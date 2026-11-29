@@ -8,14 +8,41 @@ export function assertMediaTarget(value){
 
 // The deadline applies to connection/headers, not the duration of a movie.
 // Closing/seeking on the player must also stop the old upstream download.
-export async function fetchMediaUpstream(fetcher,url,options,res,headerTimeout=30000){
+//
+// retries: 瞬时抖动的段级上游重试。上游节点抖一下（连接被掐 / 头超时 / 5xx）
+// 原本一次失败就把错误原样扔回播放器，播放器侧表现为 "Failed to open
+// segment"，滚雪球成假 EOF 整集重载（2026-11-29 23:23 真机日志）。在桥接
+// 这里就地消化，播放器根本感知不到。仅 GET/HEAD 幂等请求可安全重试；
+// 客户端已断开（播放器放弃该请求）时不再重试。
+// 注意：成功返回的路径必须保留 close 监听 —— 播放器断开时要靠它取消
+// 上游 body 下载（seek/断开取消旧下载）。
+const RETRYABLE_STATUS = new Set([500, 502, 503, 504, 522, 524]);
+export async function fetchMediaUpstream(fetcher,url,options,res,headerTimeout=30000,retries=0){
  assertMediaTarget(url);
- const controller=new AbortController(),closed=()=>controller.abort();
- res.once('close',closed);
- const timer=setTimeout(()=>controller.abort(),headerTimeout);
- try{const response=await fetcher(url,{...options,signal:controller.signal});assertMediaTarget(response.url||url);return response;}
- catch(error){res.removeListener('close',closed);throw error;}
- finally{clearTimeout(timer);}
+ const retryable = retries > 0 && (options.method || 'GET') !== 'POST';
+ for(let attempt=0;;attempt++){
+  const controller=new AbortController(),closed=()=>controller.abort();
+  res.once('close',closed);
+  const timer=setTimeout(()=>controller.abort(),headerTimeout);
+  try{
+   const response=await fetcher(url,{...options,signal:controller.signal});
+   assertMediaTarget(response.url||url);
+   if(retryable && attempt < retries && RETRYABLE_STATUS.has(response.status)){
+    // 排空并释放这条上游连接，退避后重试一次。
+    try { await response.arrayBuffer(); } catch {}
+    clearTimeout(timer); res.removeListener('close',closed);
+    if(res.writableEnded || res.destroyed) return response;
+    await new Promise(resolve => setTimeout(resolve, 300 + attempt * 400));
+    continue;
+   }
+   clearTimeout(timer); // 保留 close 监听：断开/seek 时取消 body 下载
+   return response;
+  }catch(error){
+   clearTimeout(timer); res.removeListener('close',closed);
+   if(!retryable || attempt >= retries || res.writableEnded || res.destroyed) throw error;
+  }
+  await new Promise(resolve => setTimeout(resolve, 300 + attempt * 400));
+ }
 }
 export async function forwardMediaBody(upstream,res){
  if(!upstream.body)return res.end();

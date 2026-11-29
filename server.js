@@ -77,6 +77,13 @@ const startedAt = Date.now();
 const logs = [];
 const mediaTokens = new Map();
 const mediaPlaylistEntries = new Set();
+// A finished VOD playlist is re-signed for every request, so each re-read
+// invalidates the segment URLs the player is already using; a seek or a
+// reconnect then aborts in-flight segments and starts them over. Cache the
+// rewritten playlist per source for a short window so repeated reads stay
+// byte-identical and keep the same segment tokens.
+const mediaPlaylistRewrites = new Map();
+const MEDIA_PLAYLIST_REWRITE_TTL = 20 * 60 * 1000;
 let tvboxSites = [];
 let sourceCatalogErrors = [];
 let configStatuses = [];
@@ -929,18 +936,36 @@ async function proxyMediaToken(req, res, token) {
   const headers = { ...(entry.headers || {}) };
   // An open-ended request from byte zero can be served as a full 200 response.
   // The source's PNG prefix must be removed before demuxers sniff the stream.
-  if (req.headers.range && !entry.url.toLowerCase().includes('.m3u8') && !(['hhjx-ts','hls-ts'].includes(entry.transform) && /^bytes=0-$/i.test(req.headers.range))) headers.range = req.headers.range;
+  // Re-framed TS transforms shift every byte after the stripped prefix, so a
+  // byte range taken from the raw source would land mid-packet and desynchronise
+  // the client. Serve the whole segment instead of a misaligned slice.
+  const reframedTs = ['hhjx-ts','hls-ts'].includes(entry.transform);
+  if (req.headers.range && !reframedTs && !entry.url.toLowerCase().includes('.m3u8')) headers.range = req.headers.range;
   // Source-provided request headers are part of its playback contract.
   // Replacing its UA with the client's UA can return an anti-bot page.
   // Otherwise keep the HTTP client's stable default, independent of player UA.
+  // Key on the resource actually requested: child segment tokens inherit the
+  // parent's resourcePath, so keying on resourcePath would make a segment
+  // request hit the cached playlist. Only playlist URLs may use this cache.
+  const playlistCacheKey = req.method === 'GET' && entry.url.toLowerCase().includes('.m3u8')
+    ? `${entry.siteId || ''}|${entry.url}`
+    : '';
+  if (playlistCacheKey) {
+    const rewrite = mediaPlaylistRewrites.get(playlistCacheKey);
+    if (rewrite && rewrite.expiresAt > Date.now()) {
+      return text(res, 200, rewrite.output, "application/vnd.apple.mpegurl; charset=utf-8");
+    }
+    if (rewrite) mediaPlaylistRewrites.delete(playlistCacheKey);
+  }
   const cachedPlaylist = req.method === 'GET' && entry.playlist;
-  const upstream = cachedPlaylist ? new Response(cachedPlaylist.source,{headers:{'content-type':'application/vnd.apple.mpegurl'}}) : await fetchMediaUpstream(mediaFetch,entry.url,{method:req.method,headers,redirect:'follow'},res);
+  const upstream = cachedPlaylist ? new Response(cachedPlaylist.source,{headers:{'content-type':'application/vnd.apple.mpegurl'}}) : await fetchMediaUpstream(mediaFetch,entry.url,{method:req.method,headers,redirect:'follow'},res,30000,2);
   const contentType = String(upstream.headers.get("content-type") || "").toLowerCase();
   const playlist = contentType.includes("mpegurl") || entry.url.toLowerCase().includes(".m3u8");
   if (req.method === "GET" && playlist && upstream.body) {
     const source = await upstream.text();
     const base = cachedPlaylist?.base || upstream.url || entry.url;
-    if(upstream.ok && source.trimStart().startsWith('#EXTM3U') && source.length<=2*1024*1024 && /#EXT-X-(?:ENDLIST|PLAYLIST-TYPE:VOD)/.test(source)) {
+    const vodPlaylist = upstream.ok && source.trimStart().startsWith('#EXTM3U') && source.length<=2*1024*1024 && /#EXT-X-(?:ENDLIST|PLAYLIST-TYPE:VOD)/.test(source);
+    if(vodPlaylist) {
       for(const item of mediaPlaylistEntries) if(item.expiresAt<=Date.now()){delete item.playlist;mediaPlaylistEntries.delete(item);}
       if(!mediaPlaylistEntries.has(entry) && mediaPlaylistEntries.size>=16){const oldest=mediaPlaylistEntries.values().next().value;delete oldest.playlist;mediaPlaylistEntries.delete(oldest);}
       entry.playlist={source,base};mediaPlaylistEntries.add(entry);
@@ -967,6 +992,15 @@ async function proxyMediaToken(req, res, token) {
       }
       return proxyChild(value);
     }).join("\n");
+    // Keep a finished VOD playlist stable so a seek/reconnect reuses the same
+    // segment URLs instead of invalidating the ones already in flight.
+    if (vodPlaylist && playlistCacheKey) {
+      if (mediaPlaylistRewrites.size >= 32) {
+        const oldest = mediaPlaylistRewrites.keys().next().value;
+        mediaPlaylistRewrites.delete(oldest);
+      }
+      mediaPlaylistRewrites.set(playlistCacheKey, { output, expiresAt: Date.now() + MEDIA_PLAYLIST_REWRITE_TTL });
+    }
     return text(res, upstream.ok ? 200 : upstream.status, output, "application/vnd.apple.mpegurl; charset=utf-8");
   }
   if(req.method === "GET" && upstream.status===200 && ['hhjx-ts','hls-ts'].includes(entry.transform) && upstream.body) return streamTsMedia(upstream,res);
@@ -1202,7 +1236,7 @@ async function handler(req, res) {
   // OKBOX calls the Bridge protocol without the admin token.  Only the
   // management APIs are protected; source browsing and playback remain LAN
   // service APIs so the client can use them directly.
-  const publicApi = pathname === "/api/subscriptions" || pathname === "/api/sources" || pathname === "/api/spider" || pathname === "/api/fallback" || pathname === "/api/media" || pathname === "/api/media/info";
+  const publicApi = pathname === "/api/subscriptions" || pathname === "/api/sources" || pathname === "/api/spider" || pathname === "/api/fallback" || pathname === "/api/media" || pathname === "/api/media.m3u8" || pathname === "/api/media/info";
   if (pathname.startsWith("/api/") && !publicApi) requireAdmin(req);
   if(pathname==='/api/source-verification'&&req.method==='POST'){
     const body=await readJsonBody(req);if(!['verification','verify'].includes(body.action))throw createError(400,'未知源站验证操作');
@@ -1255,7 +1289,9 @@ async function handler(req, res) {
     const request = await readJsonBody(req);
     return json(res, 200, await tvboxPlaybackFallback(req, request));
   }
-  if ((req.method === "GET" || req.method === "HEAD") && pathname === "/api/media") {
+  // OKBOX appends a `.m3u8` suffix to the bridge playlist URL it requests; accept
+  // it on the same handler so the first play does not 404 and rebuild the session.
+  if ((req.method === "GET" || req.method === "HEAD") && (pathname === "/api/media" || pathname === "/api/media.m3u8")) {
     return proxyMediaToken(req, res, url.searchParams.get("token"));
   }
   if (req.method === "GET" && pathname === "/api/media/info") {
@@ -1358,5 +1394,12 @@ const server = http.createServer((req, res) => {
 process.on('uncaughtExceptionMonitor',error=>log('进程未捕获异常',{status:500,message:error.message,stack:error.stack}));
 process.on("SIGTERM", () => { cloudHost.close(); server.close(() => process.exit(0)); });
 process.on("SIGINT", () => { cloudHost.close(); server.close(() => process.exit(0)); });
+// 播放器的 HLS 清单刷新间隔 = 目标时长（本服务 8~12s），Node 默认 keepAliveTimeout 只有 5s，
+// 会让 ffmpeg 复用中的空闲连接在刷新前被服务端 RST，表现为
+// "hls: keepalive request failed ... Connection aborted ... retrying with new connection"。
+// 这里把空闲超时放到播放器刷新间隔的两倍以上。
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 66000;
+server.requestTimeout = 0;
 server.listen(PORT, HOST, () => log("tvbox-lite started", { host: HOST, port: PORT, config: CONFIG_PATH }));
 

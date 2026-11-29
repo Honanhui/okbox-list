@@ -30,8 +30,20 @@ export async function streamTsMedia(upstream,res) {
  while(prefix.length<4472&&!done){const next=await iterator.next();done=!!next.done;if(next.value)prefix=Buffer.concat([prefix,Buffer.from(next.value)]);}
  let offset=-1;
  for(let i=0;i<Math.min(prefix.length-376,4096);i++)if(prefix[i]===71&&prefix[i+188]===71&&prefix[i+376]===71){offset=i;break;}
- const headers={'content-type':offset>=0?'video/mp2t':upstream.headers.get('content-type')||'application/octet-stream'};
- res.writeHead(upstream.status,headers);res.write(prefix.subarray(Math.max(0,offset)));
+ const start=Math.max(0,offset);
+ // A segment served without content-length is treated by libavformat as an
+ // unseekable stream. With reconnect enabled it then restarts that stream at
+ // byte 0 and appends the duplicate payload to the middle of the packets it is
+ // already parsing, which desynchronises every following 188-byte TS packet:
+ // corrupt packets, PES size mismatch and timestamps that jump backwards.
+ // The upstream response already carries its own exact length, so publish the
+ // re-framed length here and let demuxers treat the segment as seekable.
+ const upstreamLength=Number(upstream.headers.get('content-length')||0);
+ const encoding=String(upstream.headers.get('content-encoding')||'').toLowerCase();
+ const knownLength=upstream.status===200&&upstreamLength>0&&(!encoding||encoding==='identity')?upstreamLength-start:null;
+ const headers={'content-type':offset>=0?'video/mp2t':upstream.headers.get('content-type')||'application/octet-stream','accept-ranges':'none'};
+ if(knownLength!==null&&knownLength>=0)headers['content-length']=String(knownLength);
+ res.writeHead(upstream.status,headers);res.write(prefix.subarray(start));
  while(!done){const next=await iterator.next();done=!!next.done;if(next.value)res.write(next.value);}
  res.end();
 }
