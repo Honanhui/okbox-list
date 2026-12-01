@@ -14,7 +14,7 @@ export async function catNodeCatalog(fetcher,signal,subscriptionUrl){
  const response=await fetcher(base+'/catalog',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({url:subscriptionUrl}),signal:signal?AbortSignal.any([signal,AbortSignal.timeout(catalogTimeout)]):AbortSignal.timeout(catalogTimeout)});
  const result=await response.json();if(!response.ok)throw new Error(result.error||'Cat 订阅抓取失败');
  const root=result.root,runtimeBase=base+'/r/'+result.id;if(!/^[a-f0-9]{24}$/.test(result.id)||!Array.isArray(root.video?.sites))throw new Error('Cat Node 目录格式无效');
- return root.video.sites.filter(site=>!isCatSetupSite({...site,runtime:'cat-node'})).map(site=>{const url=new URL(site.api,'http://localhost');if(!/^\/spider\/[^/]+\/\d+\/?$/.test(url.pathname))throw new Error('Cat Node 站点路径无效');return {...site,api:runtimeBase+url.pathname,runtimeBase,runtime:'cat-node',timeout:Math.min(120,Math.max(25,Number(site.timeout)||25)),sourceUrl:subscriptionUrl};});
+ return root.video.sites.filter(site=>!isCatSetupSite({...site,runtime:'cat-node'})).map(site=>{const url=new URL(site.api,'http://localhost');if(!/^\/spider\/[^/]+\/\d+\/?$/.test(url.pathname))throw new Error('Cat Node 站点路径无效');return {...site,api:runtimeBase+url.pathname+(url.search||''),runtimeBase,runtime:'cat-node',timeout:Math.min(120,Math.max(25,Number(site.timeout)||25)),sourceUrl:subscriptionUrl};});
 }
 export function nodeCrawlerStatus(site){return {adapter:site.catKey||site.runtime,kind:'video',state:site.runtime==='cat-node'?'implemented':'pending',verified:false};}
 export function catNodeRequestTimeout(site,action){return ['detail','play'].includes(action)?Math.min(120,Math.max(30,Number(site.timeout)||30))*1000:30000;}

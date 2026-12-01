@@ -26,6 +26,24 @@ async function download(value,limit){
   const chunks=[];let size=0;for await(const chunk of response.body){size+=chunk.length;if(size>limit)throw new Error('订阅文件过大');chunks.push(chunk);}return Buffer.concat(chunks);
  }throw new Error('订阅重定向次数过多');
 }
+// 纯 .js 订阅（没有 .js.md5 校验文件）没有内容指纹可用，原来每次目录刷新都整包
+// 重下（上限 16MB）。这里补一层条件请求：带上次的 ETag / Last-Modified，服务端
+// 回 304 就直接跳过下载，只有内容真变了才替换脚本并重启子进程。
+async function downloadConditional(value,limit,meta){
+ if(new URL(value).protocol==='github:')return {buffer:await downloadGithub(value,limit),meta:null};
+ const original=new URL(value),auth=original.username?'Basic '+Buffer.from(decodeURIComponent(original.username)+':'+decodeURIComponent(original.password)).toString('base64'):'';
+ original.username='';original.password='';let target=original;
+ const conditional={...(auth?{authorization:auth}:{}),...(meta?.etag?{'if-none-match':meta.etag}:{}),...(meta?.lastModified?{'if-modified-since':meta.lastModified}:{})};
+ for(let hop=0;hop<5;hop++){
+  const response=await fetch(target,{headers:{'user-agent':'okhttp/4.12.0',...conditional},redirect:'manual',signal:AbortSignal.timeout(20000)}).catch(error=>{throw new Error(catDownloadError(error));});
+  if([301,302,303,307,308].includes(response.status)){const next=new URL(response.headers.get('location')||'',target);await response.body?.cancel();if(!['http:','https:'].includes(next.protocol)||next.username||next.password)throw new Error('订阅重定向无效');target=next;continue;}
+  if(response.status===304){await response.body?.cancel();return {notModified:true};}
+  if(!response.ok)throw new Error('订阅下载 HTTP '+response.status);
+  const chunks=[];let size=0;for await(const chunk of response.body){size+=chunk.length;if(size>limit)throw new Error('订阅文件过大');chunks.push(chunk);}
+  return {buffer:Buffer.concat(chunks),meta:{etag:response.headers.get('etag')||'',lastModified:response.headers.get('last-modified')||'',checkedAt:Date.now()}};
+ }
+ throw new Error('订阅重定向次数过多');
+}
 async function stop(runtime){const child=runtime.child;if(!child)return;runtime.child=null;runtime.readyRoot=null;await new Promise(resolve=>{const timer=setTimeout(()=>child.kill('SIGKILL'),3000);child.once('exit',(code,signal)=>{runtimeLog.write({level:code?'error':'info',runtimeId:runtime.id,message:'Cat子进程退出',code,signal});clearTimeout(timer);resolve()});child.kill('SIGTERM');});}
 function start(runtime){if(runtime.child||stopping)return;const child=spawn(process.execPath,[runtime.path+'/bridge-runtime/index.js'],{cwd:runtime.path,env:{PATH:process.env.PATH,HOME:runtime.path,NODE_ENV:'production',CAT_ENABLE_PAN123_COMMUNITY:process.env.CAT_ENABLE_PAN123_COMMUNITY!=='0'?'1':'0',NODE_OPTIONS:process.env.NODE_OPTIONS||'',...catNetworkEnv(process.env,configuredFileProxy),PORT:String(runtime.port),HOST:'127.0.0.1',NODE_PATH:runtime.path},stdio:['ignore','pipe','pipe']});runtime.child=child;capture(child.stdout,runtime,'stdout');capture(child.stderr,runtime,'stderr');runtime.initialized=new Map();child.on('error',()=>{});child.once('exit',(code,signal)=>{runtimeLog.write({level:code?'error':'info',runtimeId:runtime.id,message:'Cat子进程退出',code,signal});if(runtime.child===child){runtime.child=null;runtime.readyRoot=null;}});}
 async function readyOnce(runtime){const original=await fs.readFile(runtime.path+'/index.js','utf8');const patched=instrumentCat(original);await fs.mkdir(runtime.path+'/bridge-runtime',{recursive:true});await fs.writeFile(runtime.path+'/bridge-runtime/package.json',JSON.stringify({type:'commonjs'}));await fs.writeFile(runtime.path+'/bridge-runtime/index.js',patched.source,{mode:0o600});runtime.credentialHook=patched.enabled;start(runtime);const deadline=Date.now()+45000;while(Date.now()<deadline){try{const response=await fetch(`http://127.0.0.1:${runtime.port}/config`,{signal:AbortSignal.timeout(2000)});if(response.ok){const root=await response.json();if(Array.isArray(root.video?.sites)){runtime.readyRoot=root;return root;}}}catch{}if(!runtime.child)throw new Error('Cat 程序启动失败或不兼容');await new Promise(resolve=>setTimeout(resolve,250));}throw new Error('Cat 程序启动超时');}
@@ -35,7 +53,18 @@ async function catalog(value){const url=sourceUrl(value),id=crypto.createHash('s
   const scriptUrl=new URL(url);scriptUrl.pathname=scriptUrl.pathname.replace(/\.md5$/,'');let script,expected;
   if(url.pathname.endsWith('.md5')){expected=(await download(url,128)).toString().trim().toLowerCase();if(!/^[a-f0-9]{32}$/.test(expected))throw new Error('Cat 校验文件格式无效');}
   const current=await fs.readFile(runtime.path+'/index.js').catch(()=>null);
-  if(!expected||!current||crypto.createHash('md5').update(current).digest('hex')!==expected){script=await download(scriptUrl,16*1024*1024);if(expected&&crypto.createHash('md5').update(script).digest('hex')!==expected)throw new Error('Cat 程序校验失败');if(!current||!current.equals(script)){await fs.writeFile(runtime.path+'/index.js.next',script);await fs.rename(runtime.path+'/index.js.next',runtime.path+'/index.js');await stop(runtime);}}
+  if(expected){
+   if(!current||crypto.createHash('md5').update(current).digest('hex')!==expected){script=await download(scriptUrl,16*1024*1024);if(crypto.createHash('md5').update(script).digest('hex')!==expected)throw new Error('Cat 程序校验失败');}
+  }else{
+   const metaPath=runtime.path+'/script.http.json';
+   const meta=await fs.readFile(metaPath,'utf8').then(text=>JSON.parse(text)).catch(()=>null);
+   const fetched=await downloadConditional(scriptUrl,16*1024*1024,meta);
+   if(!fetched.notModified){
+    script=fetched.buffer;
+    if(fetched.meta)await fs.writeFile(metaPath,JSON.stringify(fetched.meta),{mode:0o600}).catch(()=>{});
+   }
+  }
+  if(script&&(!current||!current.equals(script))){await fs.writeFile(runtime.path+'/index.js.next',script);await fs.rename(runtime.path+'/index.js.next',runtime.path+'/index.js');await stop(runtime);}
   const root=await ready(runtime);return {id,root};
  })().finally(()=>{runtime.pending=null});return runtime.pending;
 }

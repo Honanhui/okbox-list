@@ -69,7 +69,10 @@ function catAccountStatus(account){
 function withCatAccountStatus(result){return {...result,accounts:(result.accounts||[]).map(account=>({...account,catSync:catAccountStatus(account)}))};}
 
 const ADMIN_TOKEN = String(process.env.ADMIN_TOKEN || "").trim();
-const VERSION = "0.4";
+const VERSION = "0.5";
+// 构建标记：同版本号可能有多次构建（例如 0.5 的解析表修订），部署后一眼能确认
+// 跑的是哪一份产物，不用猜。
+const BUILD = String(process.env.BUILD_TAG || "2026-12-01-parse").trim();
 const TVBOX_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36";
 const TVBOX_ACCEPT = "application/json, text/plain, */*";
 const TVBOX_HEADERS = { accept: TVBOX_ACCEPT, "accept-language": "zh-CN,zh;q=0.9", "user-agent": TVBOX_USER_AGENT };
@@ -84,6 +87,15 @@ const mediaPlaylistEntries = new Set();
 // byte-identical and keep the same segment tokens.
 const mediaPlaylistRewrites = new Map();
 const MEDIA_PLAYLIST_REWRITE_TTL = 20 * 60 * 1000;
+// 取流令牌的有效期。原来是 30 分钟的滑动窗口：手机长时间退后台（超过半小时
+// 没有任何分片请求）后令牌必然过期，回前台重载继续用旧地址就被这里 404 拒掉，
+// 播放器侧表现为 END_FILE error=-13、"视频正在加载中"长转。默认拉到 12 小时，
+// 仍按每次访问滑动续期；可用 MEDIA_TOKEN_TTL_MIN 覆盖。
+const MEDIA_TOKEN_TTL_MIN = (() => {
+  const value = Number(process.env.MEDIA_TOKEN_TTL_MIN || 720);
+  return Number.isFinite(value) && value > 0 ? value : 720;
+})();
+const MEDIA_TOKEN_TTL_MS = MEDIA_TOKEN_TTL_MIN * 60 * 1000;
 let tvboxSites = [];
 let sourceCatalogErrors = [];
 let configStatuses = [];
@@ -532,6 +544,7 @@ function activeTvboxSites() {
 
 function subscriptionCatalog() {
   return {
+    version: VERSION,
     activeId: selectedSubscriptionId() || "", revision: config.revision || 0,
     bridge: bridgeHealth(),
     sources: config.configUrls.map(item => {
@@ -888,7 +901,7 @@ function bridgeSource(site) {
 
 function mediaToken(entry) {
   const token = crypto.randomBytes(18).toString("base64url");
-  mediaTokens.set(token, { ...entry, expiresAt: Date.now() + 30 * 60 * 1000 });
+  mediaTokens.set(token, { ...entry, expiresAt: Date.now() + MEDIA_TOKEN_TTL_MS });
   return token;
 }
 
@@ -898,7 +911,7 @@ function getMediaToken(token) {
     mediaTokens.delete(String(token || ""));
     throw createError(404, "播放地址已过期，请重新打开视频");
   }
-  entry.expiresAt = Date.now() + 30 * 60 * 1000;
+  entry.expiresAt = Date.now() + MEDIA_TOKEN_TTL_MS;
   return entry;
 }
 
@@ -907,6 +920,9 @@ async function bridgeTvboxRuntimePlayer(req,request,site){
  let value=aliEpisode(request.id)?await aliPlayback.play(request.id):isDj92Site(site)?await dj92Request(request,remoteFetch):await catNodeRequest(site,request,remoteFetch);
  if(Number(value?.parse)||Number(value?.jx))value=await resolvePlayerPage(value,remoteFetch,normalizeHttpHeaders(value.header||value.headers));
  const url=String(value?.url||value?.streamUrl||'').trim();if(!/^https?:\/\//i.test(url))throw createError(502,'Cat Node 没有返回 HTTP 播放地址');
+ // 源站/解析服务给的提示（msg）原先直接丢掉，出问题时只剩一句通用报错。
+ // 记进网关日志，排障时能看到源站到底说了什么；不改变下发内容。
+ const notice=String(value?.msg||'').trim();if(notice)log('片源提示',{message:notice.slice(0,160),site:site.name});
  const token=mediaToken({url,siteId:site.key,resourcePath:url,headers:normalizeHttpHeaders(value.header||value.headers),transform:value.mediaTransform});
  return mediaClientResult(value,publicBaseUrl(req)+'/api/media?token='+encodeURIComponent(token));
 }
@@ -1227,6 +1243,7 @@ async function handler(req, res) {
       ...bridgeHealth(),
       service: "tvbox-lite",
       version: VERSION,
+      build: BUILD,
       sources: activeTvboxSites().length,
       proxy: proxyStatus(),
       catNode: {enabled:catNodeEnabled()},
