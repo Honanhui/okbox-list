@@ -73,7 +73,18 @@ const server=http.createServer(async(req,res)=>{try{
  const url=new URL(req.url,'http://localhost');
  if(url.pathname==='/health'){res.setHeader('content-type','application/json');res.end(JSON.stringify({ok:true,runtimes:runtimes.size}));return;}
  if(url.pathname==='/catalog'&&req.method==='POST'){let body='';for await(const chunk of req){body+=chunk;if(body.length>16384)throw new Error('请求过大');}const result=await catalog(JSON.parse(body).url);res.setHeader('content-type','application/json');res.end(JSON.stringify(result));return;}
- const match=url.pathname.match(/^\/r\/([a-f0-9]{24})(\/.*)$/);if(!match){res.writeHead(404);res.end();return;}
+ // 弹幕透传：/r/<id>/danmaku[/api/v2/...] 直接转发到该 runtime 子进程（bundle 自带弹幕服务）。
+ const dmMatch=url.pathname.match(/^\/r\/([a-f0-9]{24})\/danmaku(\/.*)?$/);
+ if(dmMatch){
+  try{const dmRuntime=await restore(dmMatch[1]);
+   let dmBody='';if(req.method!=='GET'&&req.method!=='HEAD'){for await(const chunk of req){dmBody+=chunk;if(dmBody.length>65536)throw new Error('请求过大');}}
+   const dmPath=(dmMatch[2]||'')+url.search;
+   const dmResponse=await fetch(`http://127.0.0.1:${dmRuntime.port}${dmPath||'/danmaku'}`,{method:req.method==='POST'?'POST':'GET',
+    headers:{...(req.headers['content-type']?{'content-type':req.headers['content-type']}:{})},...(dmBody?{body:dmBody}:{}),signal:AbortSignal.timeout(25000)});
+   res.writeHead(dmResponse.status,{'content-type':dmResponse.headers.get('content-type')||'application/json; charset=utf-8','cache-control':'no-store'});
+   res.end(Buffer.from(await dmResponse.arrayBuffer()));return;
+  }catch(error){res.writeHead(502,{'content-type':'application/json; charset=utf-8'});res.end(JSON.stringify({message:String(error.message||error)}));return;}
+ } const match=url.pathname.match(/^\/r\/([a-f0-9]{24})(\/.*)$/);if(!match){res.writeHead(404);res.end();return;}
  const runtime=await restore(match[1]);
  // Cat clients initialize each Spider before browsing. Keep this state tied
  // to the child process so a restart does not reuse old initialization.

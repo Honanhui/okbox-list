@@ -28,7 +28,7 @@ import {mediaClientResult} from './runtime/media-client-result.mjs';
 import {createAliPreviewFetch} from './runtime/ali-media-redirect.mjs';
 import {resolvePlayerPage,streamTsMedia} from './runtime/player-page.mjs';
 
-import {catNodeEnabled,catNodeCatalog,catNodeRequest,isCatNodeSubscription,nodeCrawlerStatus} from './runtime/cat-node-client.mjs';
+import {catNodeEnabled,catNodeCatalog,catNodeRequest,catNodeDanmaku,isCatNodeSubscription,nodeCrawlerStatus} from './runtime/cat-node-client.mjs';
 import {createCatAccountSync,catSyncProviders} from './runtime/cat-account-sync.mjs';
 import { fileURLToPath } from "node:url";
 import { CloudHost } from "./runtime/cloud-host.mjs";
@@ -1230,7 +1230,24 @@ async function handler(req, res) {
   const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
   const pathname = url.pathname;
   if(await serveBuiltinCat(req,res,pathname,ROOT))return;
-  if (pathname.startsWith("/cloud/")) {
+  // 订阅源内置弹幕：/d/<siteKey>/api/v2/... 直接转发到该源的 Cat 运行时（bundle 自带
+  // 弹弹play v2 兼容服务），客户端把 `/d/<siteKey>` 当弹幕接口基址。
+  if (pathname.startsWith("/d/")) {
+    const rest = pathname.slice(3);
+    const slash = rest.indexOf("/");
+    const siteKey = decodeURIComponent(slash < 0 ? rest : rest.slice(0, slash));
+    const suffix = slash < 0 ? "" : rest.slice(slash);
+    const site = activeTvboxSites().find(item => String(item.key) === siteKey);
+    if (!site || site.runtime !== "cat-node" || !site.runtimeBase) return json(res, 404, { error: "该源没有内置弹幕" });
+    let body = "";
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      for await (const chunk of req) { body += chunk; if (body.length > 65536) throw createError(413, "请求过大"); }
+    }
+    const query = new URL(req.url || "/", "http://localhost").search;
+    const result = await catNodeDanmaku(site, (suffix || "/danmaku") + query, req.method, remoteFetch, body || undefined);
+    res.writeHead(result.status, { "content-type": result.contentType, "cache-control": "no-store" });
+    return res.end(result.text);
+  }  if (pathname.startsWith("/cloud/")) {
     if (!["127.0.0.1","::1","::ffff:127.0.0.1"].includes(req.socket.remoteAddress)) throw createError(403,"凭据接口仅限服务端内部使用");
     if (pathname === "/cloud/config") return json(res,200,await cloudHost.call({action:"gateway-config"}));
     if (pathname === "/cloud/tokenm") return json(res,200,await cloudHost.call({action:"gateway-token"}));

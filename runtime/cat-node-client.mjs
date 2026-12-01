@@ -27,3 +27,17 @@ export async function catNodeRequest(site,request,fetcher){
  const raw=await response.text();let data;try{data=JSON.parse(raw);}catch{throw Object.assign(new Error(`Cat Node “${site.name}”${action}返回非完整JSON：HTTP ${response.status}，响应 ${Buffer.byteLength(raw)} 字节`),{statusCode:502});}if(!response.ok)throw Object.assign(new Error(`Cat Node “${site.name}”${action}失败：${String(data.message||data.error||response.status).slice(0,180)}`),{statusCode:response.status===429?429:502,retryAfterSeconds:data.retryAfterSeconds});
  return action==='play'?{...data,url:catMediaUrl(data.url||data.streamUrl||'',site.runtimeBase)}:data;
 }
+
+// 订阅源内置弹幕：bundle 子进程自己就提供 /danmaku 与 /api/v2/*（弹弹play v2 兼容），
+// 这里按站点 runtimeBase 转发，客户端把 `/d/<siteKey>` 当弹幕接口基址即可。
+export async function catNodeDanmaku(site,pathWithQuery,method,fetcher,body){
+ const runtimeBase=String(site?.runtimeBase||'').replace(/\/+$/,'');
+ if(!runtimeBase)throw Object.assign(new Error('该源没有内置弹幕'),{statusCode:404});
+ const target=runtimeBase+'/danmaku'+String(pathWithQuery||'/danmaku');
+ const init={method:['GET','HEAD','POST'].includes(String(method||'GET').toUpperCase())?String(method||'GET').toUpperCase():'GET',
+   headers:{accept:'application/json'},signal:AbortSignal.timeout(25000)};
+ if(body){init.headers['content-type']='application/json';init.body=typeof body==='string'?body:JSON.stringify(body);}
+ const response=await fetcher(target,init);
+ const text=await response.text();
+ return {status:response.status,contentType:response.headers.get('content-type')||'application/json; charset=utf-8',text};
+}
