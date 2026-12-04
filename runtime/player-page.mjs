@@ -177,13 +177,40 @@ function finish(value, hit) {
   };
 }
 
+const TS_PACKET = 188;
+const TS_SYNC_BYTE = 0x47;
+// 连续多少个 188 包头的 0x47 才算"真 TS 起点"。原来的判定只看 i / i+188 /
+// i+376 三个点：PNG 或脚本前缀里只要碰巧出现一次 0x47 且相隔 188 的字节也
+// 是 0x47，就会切在错误的位置上，整个分片从此错位——ffmpeg 侧表现为
+// "mpegts: Packet corrupt"、PES 长度不符、时间戳乱跳，索引打洞，播放器 seek
+// 只能落到后面的关键帧（实测 96s → 103.1s）。多查几个包把伪同步点排除掉。
+const TS_SYNC_CHECKS = 12;
+const TS_PREFIX_SCAN = 4096;
+
+export function tsSyncOffset(buffer) {
+  const limit = Math.min(buffer.length, TS_PREFIX_SCAN);
+  for (let i = 0; i < limit; i++) {
+    if (buffer[i] !== TS_SYNC_BYTE) continue;
+    const room = Math.floor((buffer.length - i - 1) / TS_PACKET);
+    if (room < 2) return -1; // 数据太短，无法判定，交给调用方按原样转发
+    const checks = Math.min(TS_SYNC_CHECKS, room);
+    let ok = true;
+    for (let k = 1; k <= checks; k++) {
+      if (buffer[i + k * TS_PACKET] !== TS_SYNC_BYTE) { ok = false; break; }
+    }
+    if (ok) return i;
+  }
+  return -1;
+}
+
 export async function streamTsMedia(upstream, res) {
   const iterator = upstream.body[Symbol.asyncIterator]();
+  const prefixTarget = TS_PREFIX_SCAN + TS_PACKET * (TS_SYNC_CHECKS + 1);
   let prefix = Buffer.alloc(0), done = false;
-  while (prefix.length < 4472 && !done) { const next = await iterator.next(); done = !!next.done; if (next.value) prefix = Buffer.concat([prefix, Buffer.from(next.value)]); }
-  let offset = -1;
-  for (let i = 0; i < Math.min(prefix.length - 376, 4096); i++) if (prefix[i] === 71 && prefix[i + 188] === 71 && prefix[i + 376] === 71) { offset = i; break; }
-  const start = Math.max(0, offset);
+  while (prefix.length < prefixTarget && !done) { const next = await iterator.next(); done = !!next.done; if (next.value) prefix = Buffer.concat([prefix, Buffer.from(next.value)]); }
+  const offset = tsSyncOffset(prefix);
+  const reflowed = offset >= 0;
+  const start = reflowed ? offset : 0;
   // A segment served without content-length is treated by libavformat as an
   // unseekable stream. With reconnect enabled it then restarts that stream at
   // byte 0 and appends the duplicate payload to the middle of the packets it is
@@ -191,12 +218,42 @@ export async function streamTsMedia(upstream, res) {
   // corrupt packets, PES size mismatch and timestamps that jump backwards.
   // The upstream response already carries its own exact length, so publish the
   // re-framed length here and let demuxers treat the segment as seekable.
+  // 尾部不足一个 188 包的残字节必须一起裁掉，否则下发的长度和实际包边界不一致，
+  // 解析器仍会读到半包。因此长度也按 188 向下取整，与实际写出的字节数严格相等。
   const upstreamLength = Number(upstream.headers.get('content-length') || 0);
   const encoding = String(upstream.headers.get('content-encoding') || '').toLowerCase();
-  const knownLength = upstream.status === 200 && upstreamLength > 0 && (!encoding || encoding === 'identity') ? upstreamLength - start : null;
-  const headers = { 'content-type': offset >= 0 ? 'video/mp2t' : upstream.headers.get('content-type') || 'application/octet-stream', 'accept-ranges': 'none' };
+  const restLength = upstreamLength - start;
+  const knownLength = upstream.status === 200 && upstreamLength > 0 && (!encoding || encoding === 'identity')
+    ? (reflowed ? restLength - (restLength % TS_PACKET) : restLength)
+    : null;
+  const headers = { 'content-type': reflowed ? 'video/mp2t' : upstream.headers.get('content-type') || 'application/octet-stream', 'accept-ranges': 'none' };
   if (knownLength !== null && knownLength >= 0) headers['content-length'] = String(knownLength);
-  res.writeHead(upstream.status, headers); res.write(prefix.subarray(start));
-  while (!done) { const next = await iterator.next(); done = !!next.done; if (next.value) res.write(next.value); }
+  res.writeHead(upstream.status, headers);
+  let pending = prefix.subarray(start);
+  const flushPackets = () => {
+    const usable = pending.length - (pending.length % TS_PACKET);
+    if (usable <= 0) return;
+    res.write(pending.subarray(0, usable));
+    pending = pending.subarray(usable);
+  };
+  if (!reflowed) {
+    // 认不出 TS（或数据太短）：保持原样透传，不做对齐裁切。
+    res.write(pending);
+    pending = Buffer.alloc(0);
+    while (!done) { const next = await iterator.next(); done = !!next.done; if (next.value) res.write(next.value); }
+    res.end();
+    return;
+  }
+  flushPackets();
+  while (!done) {
+    const next = await iterator.next(); done = !!next.done;
+    if (next.value) {
+      const chunk = Buffer.from(next.value);
+      pending = pending.length > 0 ? Buffer.concat([pending, chunk]) : chunk;
+      flushPackets();
+    }
+  }
+  flushPackets(); // 末尾残包（<188）丢弃，保证下发内容始终整包对齐
   res.end();
 }
+
