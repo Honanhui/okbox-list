@@ -30,6 +30,8 @@ import {resolvePlayerPage,streamTsMedia} from './runtime/player-page.mjs';
 
 import {catNodeEnabled,catNodeCatalog,catNodeRequest,catNodeDanmaku,isCatNodeSubscription,nodeCrawlerStatus} from './runtime/cat-node-client.mjs';
 import {createCatAccountSync,catSyncProviders} from './runtime/cat-account-sync.mjs';
+import {createAlistSite} from './runtime/alist-site.mjs';
+import {createDirectLinkResolver,probePlayable,pickPlayHeaders,confirmHeaderless} from './runtime/cat-direct-link.mjs';
 import { fileURLToPath } from "node:url";
 import { CloudHost } from "./runtime/cloud-host.mjs";
 
@@ -46,6 +48,8 @@ const aliPlayback=createAliPlayback({cacheFile:path.join(path.dirname(CONFIG_PAT
 const mediaFetch=createAliPreviewFetch({fetcher:remoteFetch,authorization:()=>aliPlayback.mediaAuthorization()});
 const catAccountSyncs=new Map(),catSyncStates=new Map();
 let pendingAccountSync=Promise.resolve();
+// 每个 runtime 最近一次账号同步成功的时刻：目录请求在 20 秒内不重复同步。
+const catAccountSyncAt = new Map();
 function scheduleAccountSync(){pendingAccountSync=pendingAccountSync.catch(()=>{}).then(()=>syncCatAccounts()).catch(error=>log('账号后台同步失败',{status:502,code:error.code}));}
 const tianyiQrAuth=createTianyiQrAuth({fetcher:(...args)=>remoteFetch(...args),save:async(values,name)=>{const checked=await checkTianyiWeb(values,remoteFetch);if(checked.state!=='valid')throw Error(checked.message);const saved=await cloudHost.call({action:'save',provider:'tianyi',name,values});const account=saved.accounts?.find(x=>x.provider==='tianyi');if(!account)throw Error('天翼账号保存失败');const result=await cloudHost.call({action:'tianyi-check-result',id:account.id,...checked});return {...result,state:'complete',message:checked.message};}});
 async function syncCatAccounts(runtimeBase){
@@ -54,6 +58,216 @@ async function syncCatAccounts(runtimeBase){
  const results=[];for(const base of bases){if(!catAccountSyncs.has(base))catAccountSyncs.set(base,createCatAccountSync({baseUrl:base+'/',credentials:provider=>provider==='uc'?ucCatCredentials(p=>cloudHost.call({action:'credentials',provider:p})):cloudHost.call({action:'credentials',provider}),fetcher:(...args)=>remoteFetch(...args)}));const state=await catAccountSyncs.get(base)();catSyncStates.set(base,state);results.push(...state);}return results;
 }
 
+// ---- 网盘账号有效期巡检（2026-12-05）----
+// 厂商都不公开 cookie/token 的有效期，接口里也没有"有效期"字段，唯一可靠的办法
+// 就是定期真校验一次：每 6 小时把全部账号打一遍 validate，记下结果与最近一次通过
+// 的时间（validatedAt），页面上就能看到"上次通过 → 现在失效"的真实寿命。
+// 实测教训：115/迅雷/移动/UCTV/天翼 都是显示 valid 的缓存状态，实际早掉了，
+// 一直等到播放时才报"请重新登录"，非常被动。
+// 巡检周期默认 30 天（厂商有效期普遍在 1~2 个月，且随时可能被异地登录踢掉）；
+// 除了定时巡检，管理页每个账号的「检查」按钮走 POST validate，点一次就实时刷新一次。
+const ACCOUNT_CHECK_HOURS = Math.max(1, Number(process.env.OKBOX_ACCOUNT_CHECK_HOURS || 24 * 30));
+// 启动瞬间 Bridge 可能还没吐账号列表，先等一小会儿重试，别把这一轮当成已巡检。
+const ACCOUNT_CHECK_RETRY_MS = Math.max(10 * 1000, Number(process.env.OKBOX_ACCOUNT_CHECK_RETRY_MIN || 5) * 60 * 1000);
+const ACCOUNT_CHECK_CONCURRENCY = Math.max(1, Number(process.env.OKBOX_ACCOUNT_CHECK_CONCURRENCY || 2));
+// 单个账号的校验上限：有的网盘接口会一直挂着不回包，不加超时整轮巡检就永远结束不了。
+const ACCOUNT_CHECK_ITEM_TIMEOUT_MS = Math.max(5000, Number(process.env.OKBOX_ACCOUNT_CHECK_ITEM_TIMEOUT_SEC || 20) * 1000);
+const accountCheck = { lastRunAt: 0, lastAttemptAt: 0, retryAt: 0, running: false, results: [] };
+
+/** 单个账号实时校验。天翼没有通用 validate，必须走只读网页检查（与 HTTP 层同一条路）。 */
+async function validateCloudAccount(account) {
+  if (account.provider === 'tianyi') {
+    const secret = await cloudHost.call({ action: 'credentials', provider: 'tianyi' });
+    const checked = await checkTianyiWeb(secret, remoteFetch);
+    const result = await cloudHost.call({ action: 'tianyi-check-result', id: account.id, ...checked });
+    return { state: result.state, message: result.message || checked.message || '' };
+  }
+  const result = await cloudHost.call({ action: 'validate', id: account.id });
+  return { state: result.state, message: result.message || '' };
+}
+
+// ---- 播放失败 → 账号失效复检 ----
+// 只认"登录态"类错误，避免把片源本身的问题误判成账号失效。
+const LOGIN_ERROR_PATTERN = /重新登录|未配置|Cookie|Token|token|登录|失效|无效|过期|expired|invalid|401|403|4006|unauthor/i;
+const PROVIDER_HINTS = [
+  [/115/, 'pan115'],
+  [/UC\s*TV|UCTV|uctv/, 'uctv'],
+  [/UC/, 'uc'],
+  [/夸克/, 'quark'],
+  [/阿里/, 'aliyun'],
+  [/百度/, 'baidu'],
+  [/迅雷/, 'thunder'],
+  [/移动|139/, 'mobile139'],
+  [/天翼|189/, 'tianyi'],
+  [/B站|bilibili/i, 'bilibili'],
+  [/123/, 'pan123']
+];
+const accountRecheckAt = new Map();
+
+function providerFromLoginError(message) {
+  const text = String(message || '');
+  if (!text || !LOGIN_ERROR_PATTERN.test(text)) return '';
+  for (const [pattern, provider] of PROVIDER_HINTS) if (pattern.test(text)) return provider;
+  return '';
+}
+
+/** 播放时上游说"请重新登录"，就对那个账号做一次真校验（不盲标），结果立刻进账号列表。 */
+async function recheckAccountAfterPlaybackError(error, site) {
+  const provider = providerFromLoginError(error && error.message);
+  if (!provider) return;
+  // 同一个账号 5 分钟内只复检一次：播放重试很容易连发好几个同样的错误。
+  const lastAt = accountRecheckAt.get(provider) || 0;
+  if (Date.now() - lastAt < 5 * 60 * 1000) return;
+  accountRecheckAt.set(provider, Date.now());
+  try {
+    const catalog = await cloudHost.call({ action: 'catalog' });
+    const account = (catalog.accounts || []).find((item) => item.provider === provider && !item.disabled);
+    if (!account) return;
+    const checked = await validateCloudAccount(account);
+    accountCheck.results = [...accountCheck.results.filter((item) => item.id !== account.id), {
+      id: account.id, provider, name: account.name, state: checked.state, providerMessage: checked.message,
+      previousState: account.state, previousValidatedAt: Number(account.validatedAt) || 0,
+      triggeredByPlayback: true, manualAt: Date.now()
+    }].sort((left, right) => String(left.name).localeCompare(String(right.name)));
+    log('播放失败账号复检', {
+      provider, site: site && site.name, state: checked.state,
+      trigger: String((error && error.message) || '').slice(0, 120)
+    });
+  } catch (inner) {
+    log('播放失败账号复检异常', { provider, message: String((inner && inner.message) || inner).slice(0, 120) });
+  }
+}
+
+/** 新增账号 / 扫码登录完成后立即校验一次：页面不用再手动点「检查」就能看到真实状态。 */
+async function autoValidateAfterLogin(body, fallbackResult) {
+  try {
+    const catalog = await cloudHost.call({ action: 'catalog' });
+    const accounts = catalog.accounts || [];
+    let target = body.id ? accounts.find((item) => item.id === body.id) : undefined;
+    // save 类请求没有 id，只能按 provider 找（同一网盘只留一个主账号）。
+    if (!target && body.provider) target = accounts.find((item) => item.provider === body.provider && !item.disabled);
+    if (!target) return fallbackResult;
+    const checked = await validateCloudAccount(target);
+    log('登录后自动校验', {
+      provider: target.provider, name: target.name,
+      state: checked.state, providerMessage: String(checked.message || '').slice(0, 120)
+    });
+    const fresh = withCatAccountStatus(await cloudHost.call({ action: 'catalog' }));
+    const freshAccount = (fresh.accounts || []).find((item) => item.id === target.id);
+    if (freshAccount) {
+      accountCheck.results = [...accountCheck.results.filter((item) => item.id !== freshAccount.id), {
+        id: freshAccount.id, provider: freshAccount.provider, name: freshAccount.name,
+        state: freshAccount.state, message: freshAccount.validationMessage || checked.message || '',
+        previousState: target.state, previousValidatedAt: Number(target.validatedAt) || 0, source: 'auto-after-login',
+        manual: true, manualAt: Date.now()
+      }].sort((left, right) => String(left.name).localeCompare(String(right.name)));
+      if (accountCheck.lastRunAt === 0) accountCheck.lastRunAt = Date.now();
+    }
+    return fresh;
+  } catch (error) {
+    log('登录后自动校验失败', { message: String((error && error.message) || error).slice(0, 120) });
+    return fallbackResult;
+  }
+}
+
+/** 单账号校验加超时，避免某个网盘接口挂住拖死整轮巡检。 */
+async function validateCloudAccountWithTimeout(account) {
+  let timer;
+  try {
+    return await Promise.race([
+      validateCloudAccount(account),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('校验超时')), ACCOUNT_CHECK_ITEM_TIMEOUT_MS); })
+    ]);
+  } finally { clearTimeout(timer); }
+}
+
+/** 全量巡检：限并发，单个失败不影响其它账号。 */
+async function revalidateCloudAccounts(reason = 'schedule') {
+  // 双重保护：并发请求/页面轮询不能连着触发同一轮巡检（实测会被打成日志风暴）。
+  if (accountCheck.running) return accountCheck.results;
+  if (reason === 'stale-read' && Date.now() - accountCheck.lastAttemptAt < 60 * 1000) return accountCheck.results;
+  accountCheck.running = true;
+  accountCheck.lastAttemptAt = Date.now();
+  const started = Date.now();
+  try {
+    const catalog = await cloudHost.call({ action: 'catalog' });
+    const accounts = (catalog.accounts || []).filter((account) => !account.disabled);
+    if (accounts.length === 0) {
+      // 刚启动时 Bridge 还没吐账号列表，这时别把 lastRunAt 记成已巡检，5 分钟后重试。
+      log('账号巡检跳过', { reason, note: '账号列表暂未就绪，5 分钟后重试' });
+      accountCheck.lastRunAt = 0;
+      accountCheck.retryAt = Date.now() + ACCOUNT_CHECK_RETRY_MS;
+      return accountCheck.results;
+    }
+    const results = [];
+    let cursor = 0;
+    const workers = [];
+    for (let index = 0; index < Math.min(ACCOUNT_CHECK_CONCURRENCY, accounts.length); index++) {
+      workers.push(async () => {
+        while (cursor < accounts.length) {
+          const account = accounts[cursor++];
+          const base = {
+            id: account.id, provider: account.provider, name: account.name,
+            previousState: account.state || '', previousValidatedAt: Number(account.validatedAt) || 0
+          };
+          try {
+            const checked = await validateCloudAccountWithTimeout(account);
+            results.push({ ...base, state: checked.state, message: checked.message });
+            if (checked.state !== 'valid') {
+              log('账号巡检发现失效', {
+                reason, provider: account.provider, name: account.name, providerMessage: checked.message,
+                lastValidatedAt: new Date(base.previousValidatedAt || 0).toISOString()
+              });
+            }
+          } catch (error) {
+            results.push({ ...base, state: 'error', message: String((error && error.message) || error).slice(0, 160) });
+          }
+        }
+      });
+    }
+    // workers 里存的是函数，必须逐个调用；直接 Promise.all(workers) 只会把函数当值 resolve，巡检等于没跑。
+    await Promise.all(workers.map((run) => run()));
+    accountCheck.lastRunAt = Date.now();
+    accountCheck.results = results.sort((left, right) => String(left.name).localeCompare(String(right.name)));
+    if (results.length > 0) {
+      log('账号巡检完成', {
+        reason, accounts: results.length,
+        invalid: results.filter((item) => item.state !== 'valid').map((item) => item.provider),
+        durationMs: Date.now() - started
+      });
+    }
+  } catch (error) {
+    log('账号巡检失败', { reason, message: String((error && error.message) || error).slice(0, 160) });
+  } finally {
+    accountCheck.running = false;
+  }
+  return accountCheck.results;
+}
+
+function scheduleAccountCheck() {
+  const intervalMs = Math.max(60 * 1000, ACCOUNT_CHECK_HOURS * 3600 * 1000);
+  // 注意：30 天 = 2.592e9 ms 超过 setTimeout 的 32 位上限（约 24.8 天），
+  // 直接 setInterval 会被 Node 截断成 1ms，变成死循环巡检；所以用到期时间 + 分段休眠接力。
+  const MAX_DELAY = 60 * 60 * 1000;
+  let dueAt = Date.now() + 10000; // 启动 10 秒后先跑一遍：重启即刷新，不看旧缓存。
+  const arm = () => {
+    // 账号列表还没就绪时会登记 retryAt，优先按它重试，别傻等 30 天。
+    const target = accountCheck.retryAt ? Math.min(dueAt, accountCheck.retryAt) : dueAt;
+    const wait = Math.min(MAX_DELAY, Math.max(0, target - Date.now()));
+    setTimeout(() => {
+      const now = Date.now();
+      if (accountCheck.retryAt && now >= accountCheck.retryAt) {
+        accountCheck.retryAt = 0;
+        void revalidateCloudAccounts('retry');
+      } else if (now >= dueAt) {
+        void revalidateCloudAccounts('schedule');
+        dueAt = now + intervalMs;
+      }
+      arm();
+    }, wait).unref();
+  };
+  arm();
+}
 function catAccountStatus(account){
  if(account.provider==='aliyun')return {state:'bridge',message:'Bridge 阿里分享播放驱动已接入'};
  if(!catSyncProviders.includes(account.provider))return {state:'unsupported',message:'当前 Cat 凭据接口尚未接通'};
@@ -97,6 +311,37 @@ const MEDIA_TOKEN_TTL_MIN = (() => {
 })();
 const MEDIA_TOKEN_TTL_MS = MEDIA_TOKEN_TTL_MIN * 60 * 1000;
 let tvboxSites = [];
+// cat 网盘源直连：cat 的播放地址是 /proxy/<provider>/<uuid>，真实 CDN 地址藏在
+// cat 子进程内存里。运行时补丁给它加了一个只读接口，这里把 uuid 换成真实地址，
+// 先用 2 字节 Range 探一次，通了才下发给播放器，所以不会把 403 的地址丢给用户。
+const resolveCatDirectLink = createDirectLinkResolver({
+  fetcher: (...args) => remoteFetch(...args),
+  token: String(process.env.OKBOX_DIRECT_TOKEN || '')
+});
+const CAT_DIRECT_ENABLED = String(process.env.OKBOX_CAT_DIRECT || '1') !== '0';
+// AList 直连站点（可选）：配了 OKBOX_ALIST_URL 就会出现在源列表里。
+// 它和 cat 源并列，但播放走 AList 的 /d/ 直链，字节不经过本网关。
+const ALIST_URL = String(process.env.OKBOX_ALIST_URL || '').replace(/\/+$/, '');
+const ALIST_TOKEN = String(process.env.OKBOX_ALIST_TOKEN || '');
+const ALIST_ROOT = String(process.env.OKBOX_ALIST_ROOT || '/');
+const alistSite = ALIST_URL ? createAlistSite({
+  baseUrl: ALIST_URL, token: ALIST_TOKEN, root: ALIST_ROOT,
+  // direct（默认）直接给网盘 CDN 直链，少一次 302；302 则借 AList 的 /d/ 跳转。
+  mode: process.env.OKBOX_ALIST_MODE || 'direct',
+  // 部分网盘直链要 Referer/UA 才不 403，例如 {"Referer":"https://pan.quark.cn"}。
+  headers: (() => {
+    const raw = String(process.env.OKBOX_ALIST_HEADERS || '').trim();
+    if (!raw) return null;
+    try { const parsed = JSON.parse(raw); return parsed && typeof parsed === 'object' ? parsed : null; } catch { return null; }
+  })(),
+  fetcher: (...args) => remoteFetch(...args)
+}) : null;
+function withAlistSite(list) {
+  const sites = Array.isArray(list) ? list.filter((site) => site.runtime !== 'alist') : [];
+  if (!alistSite) return sites;
+  return [{ key: alistSite.key, name: 'AList 网盘', runtime: 'alist', runtimeBase: ALIST_URL,
+    searchable: true, configName: 'AList', configId: 'alist' }, ...sites];
+}
 let sourceCatalogErrors = [];
 let configStatuses = [];
 const configMetadata = new Map();
@@ -539,7 +784,10 @@ function selectedSubscriptionId() {
  return client ? (config.deviceSelections?.[client] || config.activeId) : config.activeId;
 }
 function activeTvboxSites() {
-  return tvboxSites.filter(site => site.configId === selectedSubscriptionId() && !isCatSetupSite(site));
+  // AList 源不属于任何订阅，但必须一直可选，所以先并入再按订阅过滤。
+  const sites = withAlistSite(tvboxSites);
+  const active = selectedSubscriptionId();
+  return sites.filter(site => (site.runtime === 'alist' || site.configId === active) && !isCatSetupSite(site));
 }
 
 function subscriptionCatalog() {
@@ -611,7 +859,7 @@ function publicConfig() {
     settings: config.settings,
     configUrls: config.configUrls,
     refreshMinutes: config.refreshMinutes,
-    sources: tvboxSites.filter(site=>!isCatSetupSite(site)).map((site) => bridgeSource(site)),
+    sources: withAlistSite(tvboxSites).filter(site=>!isCatSetupSite(site)).map((site) => bridgeSource(site)),
     sourceErrors: sourceCatalogErrors,
     configStatuses,
     network: { proxy: proxyStatus() }
@@ -712,7 +960,7 @@ function restoreCatalogCache() {
       statuses.push({ id: item.id, name: item.name, url: item.url, enabled: item.enabled, state: item.enabled ? "refreshing" : "disabled", message: item.enabled ? "正在抓取…" : "已停用", sourceCount: 0, fetchedAt: null });
     }
   }
-  tvboxSites = restored;
+  tvboxSites = withAlistSite(restored);
   configStatuses = statuses;
 }
 
@@ -729,7 +977,10 @@ function publicBaseUrl(req) {
   return `${protocol}://${req.headers.host || `localhost:${PORT}`}`;
 }
 
-function isDockerExecutableTvboxSite(site){return site.runtime==='cat-node' && catNodeEnabled();}
+function isDockerExecutableTvboxSite(site){
+  if(site.runtime==='alist')return !!alistSite;
+  return site.runtime==='cat-node' && catNodeEnabled();
+}
 
 async function fetchConfigUrl(configUrl, signal) {
  if(!isCatNodeSubscription(configUrl))throw createError(400,'只支持 Cat Node .js 或 .js.md5 订阅，不支持 JSON 订阅');
@@ -833,7 +1084,7 @@ async function refreshTvboxCatalog(onlyId = "", signal) {
     }
   }
   if(signal?.aborted)return publicConfig();
-  tvboxSites = next;
+  tvboxSites = withAlistSite(next);
   sourceCatalogErrors = errors;
   configStatuses = statuses;
   await saveCatalogCache().catch((error) => log("解析缓存保存失败", { message: error.message }));
@@ -915,26 +1166,131 @@ function getMediaToken(token) {
   return entry;
 }
 
+// 网关自己发的地址（/api/media）或回环地址不该再当成"直链"下发，
+// 它们要么本来就该由本机代理，要么手机根本访问不到。
+function isOwnMediaUrl(req,url){
+ try{
+  const target=new URL(url),base=new URL(publicBaseUrl(req));
+  if(target.host===base.host)return true;
+  return ['127.0.0.1','localhost','0.0.0.0','::1'].includes(target.hostname);
+ }catch{return true;}
+}
+
 async function bridgeTvboxRuntimePlayer(req,request,site){
  if(!isDj92Site(site)&&!aliEpisode(request.id)){await pendingAccountSync;await syncCatAccounts(site.runtimeBase);}
- let value=aliEpisode(request.id)?await aliPlayback.play(request.id):isDj92Site(site)?await dj92Request(request,remoteFetch):await catNodeRequest(site,request,remoteFetch);
+ let value;
+ try{
+  value=aliEpisode(request.id)?await aliPlayback.play(request.id):isDj92Site(site)?await dj92Request(request,remoteFetch):await catNodeRequest(site,request,remoteFetch);
+ }catch(error){
+  // 播放失败顺手做一次账号失效复检：上游一句"请重新登录"过去只能等到用户
+  // 主动去点检查，现在当天就能在账号列表里标红。
+  void recheckAccountAfterPlaybackError(error, site);
+  throw error;
+ }
  if(Number(value?.parse)||Number(value?.jx))value=await resolvePlayerPage(value,remoteFetch,normalizeHttpHeaders(value.header||value.headers));
  const url=String(value?.url||value?.streamUrl||'').trim();if(!/^https?:\/\//i.test(url))throw createError(502,'Cat Node 没有返回 HTTP 播放地址');
  // 源站/解析服务给的提示（msg）原先直接丢掉，出问题时只剩一句通用报错。
  // 记进网关日志，排障时能看到源站到底说了什么；不改变下发内容。
  const notice=String(value?.msg||'').trim();if(notice)log('片源提示',{message:notice.slice(0,160),site:site.name});
+ // 直连优先：把 cat 的 /proxy/<provider>/<uuid> 换成网盘 CDN 真实地址，
+ // 播放器这一跳就到 CDN，字节不再经 NAS。探不通就退回 /api/media，行为不变。
+ if(CAT_DIRECT_ENABLED&&/\/proxy\/[A-Za-z0-9_]+\/[0-9a-fA-F-]{16,64}/.test(url)){
+  const direct=await resolveCatDirectLink({proxyUrl:url,signal:req?.signal?AbortSignal.any([req.signal,AbortSignal.timeout(9000)]):AbortSignal.timeout(9000)}).catch(()=>null);
+  if(direct){
+   const directResult=mediaClientResult({...value,url:direct.url,headers:direct.headers},direct.url);
+   if(Object.keys(direct.headers||{}).length)directResult.headers=direct.headers;
+   log('直连下发',{site:site.name,host:(()=>{try{return new URL(direct.url).host;}catch{return '';}})()});
+   return directResult;
+  }
+ }
+ // 片源本身就给绝对地址（普通网页源/直链源）：同样直接下发，别再包一层代理。
+ // 只有探得通（200/206）才下发，避免把防盗链失败的地址丢给播放器。
+ if(CAT_DIRECT_ENABLED&&!isOwnMediaUrl(req,url)&&!/\/(proxy|api\/media)\//.test(new URL(url).pathname)){
+  const headers=normalizeHttpHeaders(value.header||value.headers);
+  const safe=pickPlayHeaders(headers);
+  if(await probePlayable({url,headers,fetcher:remoteFetch,signal:AbortSignal.timeout(7000)})&&
+     await confirmHeaderless({url,headers:safe,fetcher:remoteFetch,signal:AbortSignal.timeout(5000)})){
+   const directResult=mediaClientResult({...value,url},url);
+   log('直连下发',{site:site.name,host:(()=>{try{return new URL(url).host;}catch{return '';}})()});
+   return directResult;
+  }
+ }
  const token=mediaToken({url,siteId:site.key,resourcePath:url,headers:normalizeHttpHeaders(value.header||value.headers),transform:value.mediaTransform});
  return mediaClientResult(value,publicBaseUrl(req)+'/api/media?token='+encodeURIComponent(token));
 }
 
+// 目录类响应的短期缓存：网盘源取一次详情要 10 秒（要枚举上千集），
+// 用户从详情页返回、重进、或播放前再取一次时不该再等一遍。
+// 只缓存成功的 home/category/search/detail，播放结果绝不缓存。
+const spiderResponseCache = new Map();
+const SPIDER_CACHE_TTL_MS = { home: 45e3, category: 30e3, search: 60e3, detail: 120e3 };
+function spiderCacheKey(site, request) {
+  const action = String(request.action || '');
+  if (!SPIDER_CACHE_TTL_MS[action]) return '';
+  if (request.noCache === true || request.refresh === true) return '';
+  const filters = request.extend ? JSON.stringify(request.extend) : '';
+  return [site.key, action, request.id || '', request.categoryId || '', request.page || '', request.keyword || '', filters].join('|');
+}
+function spiderCacheGet(key) {
+  const hit = key ? spiderResponseCache.get(key) : undefined;
+  if (!hit) return null;
+  if (hit.expiresAt <= Date.now()) { spiderResponseCache.delete(key); return null; }
+  hit.expiresAt = Date.now() + hit.ttl; // 命中后续期，连续翻页不会反复打源站
+  return hit.value;
+}
+function spiderCacheSet(key, value) {
+  if (!key) return;
+  const ttl = SPIDER_CACHE_TTL_MS[key.split('|')[1]] || 0;
+  if (!ttl) return;
+  if (spiderResponseCache.size >= 240) {
+    const oldest = spiderResponseCache.keys().next().value;
+    spiderResponseCache.delete(oldest);
+  }
+  spiderResponseCache.set(key, { value, ttl, expiresAt: Date.now() + ttl });
+}
+
 async function bridgeTvboxSpider(req,request,site){
+ if(site.runtime==='alist'){
+   // AList 源：解析和换链都交给 AList，播放直接给 /d/ 直链（或网盘 raw_url），
+   // 网关只转发 JSON，不代理任何字节。和 alist-tvbox 的形态一致。
+   const action=String(request.action||'');
+   const page=Number(request.page)||1;
+   if(action==='home')return tvboxResult(await alistSite.home());
+   if(action==='category')return tvboxResult(await alistSite.category(request.categoryId||request.tid,page));
+   if(action==='search')return tvboxResult(await alistSite.search(request.keyword||request.wd,page));
+   if(action==='detail')return tvboxResult(await alistSite.detail(request.id));
+   if(action==='player'){
+     const played=await alistSite.play(request.id||request.flag);
+     const url=String(played?.url||'');
+     if(!/^https?:\/\//i.test(url))throw createError(502,'AList 没有返回可播放地址');
+     // 客户端读 streamUrl；这里必须是直链，不能再包成 /api/media。
+     // 直链接的是网盘 CDN，播放器这一跳就到底，字节不经过网关也不经过 AList。
+     const out={url,streamUrl:url,parse:0,jx:0,msg:''};
+     if(played?.headers&&Object.keys(played.headers).length)out.headers=played.headers;
+     return out;
+   }
+   throw createError(400,`AList 不支持的操作：${action||'空'}`);
+ }
  if(!isDockerExecutableTvboxSite(site))throw createError(501,`源“${site.name}”尚未匹配 Cat Node 适配器`);
  if(request.action==='player')return bridgeTvboxRuntimePlayer(req,request,site);
  if(request.action==='detail'&&aliShare(request.id))return tvboxResult(await aliPlayback.detail(request.id));
- // Cloud-backed catalogues may need account authorization before playback.
- // Reuse the per-runtime capability check and credential digests here too.
- if(!isDj92Site(site)){await pendingAccountSync;await syncCatAccounts(site.runtimeBase);}
+ // 账号同步只为取凭据，但它决定"受保护目录能不能读"（私有阿里/UC 列表），
+ // 所以仍然等：先等后台同步，再做一次按 runtime 的同步。为了不让详情页被拖慢，
+ // 最近 20 秒内同步成功过的 runtime 直接跳过这一轮。
+ if(!isDj92Site(site)){
+   // 启动时那次全量同步要把所有 runtime 的账号都推一遍，可能要几十秒。
+   // 详情页最多陪它等 3 秒；真正决定"能不能读私有目录"的是下面这一次
+   // 按 runtime 的同步，它仍然必须成功，失败就直接抛出去，
+   // 绝不能拿没凭据的请求去撞受保护目录（有测试守着这条）。
+   await Promise.race([pendingAccountSync.catch(()=>{}),new Promise(resolve=>setTimeout(resolve,3000))]);
+   const lastSync=catAccountSyncAt.get(site.runtimeBase)||0;
+   if(Date.now()-lastSync>20000){await syncCatAccounts(site.runtimeBase);catAccountSyncAt.set(site.runtimeBase,Date.now());}
+ }
+ const cacheKey=spiderCacheKey(site,request),cached=spiderCacheGet(cacheKey);
+ if(cached)return tvboxResult(rewriteCatPosters(cached,site,url=>publicBaseUrl(req)+'/api/media?token='+
+   encodeURIComponent(mediaToken({url,siteId:site.key,headers:{}}))));
  const value=isDj92Site(site)?await dj92Request(request,remoteFetch):await catNodeRequest(site,request,remoteFetch);
+ spiderCacheSet(cacheKey,value);
  return tvboxResult(rewriteCatPosters(value,site,url=>publicBaseUrl(req)+'/api/media?token='+
    encodeURIComponent(mediaToken({url,siteId:site.key,headers:{}}))));
 }
@@ -942,7 +1298,7 @@ async function bridgeTvboxSpider(req,request,site){
 async function bridgeSpider(req, request) {
   const action = String(request.action || "").trim();
   if(['verification','verify'].includes(action))throw createError(400,'源站验证请使用管理接口');
-  const remoteSite = tvboxSites.find((item) => item.key === String(request.siteKey || "").trim());
+  const remoteSite = withAlistSite(tvboxSites).find((item) => item.key === String(request.siteKey || "").trim());
   if (remoteSite && !isCatSetupSite(remoteSite)) return bridgeTvboxSpider(req, request, remoteSite);
   throw createError(400, `不支持的 Bridge 操作：${action || "空操作"}`);
 }
@@ -974,7 +1330,43 @@ async function proxyMediaToken(req, res, token) {
     if (rewrite) mediaPlaylistRewrites.delete(playlistCacheKey);
   }
   const cachedPlaylist = req.method === 'GET' && entry.playlist;
-  const upstream = cachedPlaylist ? new Response(cachedPlaylist.source,{headers:{'content-type':'application/vnd.apple.mpegurl'}}) : await fetchMediaUpstream(mediaFetch,entry.url,{method:req.method,headers,redirect:'follow'},res,30000,2);
+  // Cat 运行时的播放地址是它自己的本地缓存服务（/r/<id>/…）。它是"按需下载"的：
+  // 播放器要的那一段还没从网盘拉下来时，它直接回 404（ENOENT），而不是等一会儿。
+  // 客户端拿到 404 就判死（ExoPlayer/mpv 都是），表现就是"取流中断"。
+  // 所以这里不能在 404 上直接放行：等到它把块拉下来（最多 8 秒），
+  // 实在没有才回 503 + Retry-After，让播放器当作"暂时不可用"重试，
+  // 而不是当成"文件不存在"放弃。
+  let catRuntimeMedia = false;try{catRuntimeMedia=/^\/r\/[a-f0-9]{24}\//i.test(new URL(entry.url).pathname);}catch{}
+  const headerTimeout = catRuntimeMedia ? 90000 : 30000;
+  const mediaRetries = catRuntimeMedia ? 0 : 2;
+  const CAT_RETRYABLE = new Set([404, 500, 502, 503, 504, 522, 524]);
+  let upstream = cachedPlaylist ? new Response(cachedPlaylist.source,{headers:{'content-type':'application/vnd.apple.mpegurl'}}) : await fetchMediaUpstream(mediaFetch,entry.url,{method:req.method,headers,redirect:'follow'},res,headerTimeout,mediaRetries);
+  if(catRuntimeMedia && !cachedPlaylist && CAT_RETRYABLE.has(upstream.status) && req.method !== 'POST'){
+    const deadline=Date.now()+8000;
+    while(Date.now()<deadline && !res.destroyed && !res.writableEnded && CAT_RETRYABLE.has(upstream.status)){
+      try{await upstream.arrayBuffer();}catch{}
+      await new Promise(resolve=>setTimeout(resolve,250));
+      if(res.destroyed||res.writableEnded)break;
+      upstream=await fetchMediaUpstream(mediaFetch,entry.url,{method:req.method,headers,redirect:'follow'},res,headerTimeout,0);
+    }
+    // 还是没准备好：告诉播放器"稍后再来"，不要告诉它"文件没有"。
+    // 还是没准备好：先试一次网盘真实地址（直连补丁能拿到的话，这一块自己就能取，
+    // 不用再等 cat 把分片落盘），拿不到才告诉播放器"稍后再来"。
+    if(CAT_RETRYABLE.has(upstream.status) && CAT_DIRECT_ENABLED){
+      const direct=await resolveCatDirectLink({proxyUrl:entry.url}).catch(()=>null);
+      if(direct){
+        try{await upstream.arrayBuffer();}catch{}
+        const directHeaders={...direct.headers};
+        const range=req.headers.range || headers.range;
+        if(range)directHeaders.range=range;
+        upstream=await fetchMediaUpstream(mediaFetch,direct.url,{method:req.method,headers:directHeaders,redirect:'follow'},res,headerTimeout,0);
+      }
+    }
+    if(CAT_RETRYABLE.has(upstream.status)){
+      try{await upstream.arrayBuffer();}catch{}
+      upstream=new Response(null,{status:503,headers:{'retry-after':'1'}});
+    }
+  }
   const contentType = String(upstream.headers.get("content-type") || "").toLowerCase();
   const playlist = contentType.includes("mpegurl") || entry.url.toLowerCase().includes(".m3u8");
   if (req.method === "GET" && playlist && upstream.body) {
@@ -1280,7 +1672,23 @@ async function handler(req, res) {
   if(pathname==='/source-verification'&&req.method==='GET')return text(res,200,sourceVerificationPage,'text/html; charset=utf-8');
   if(pathname==='/api/crawlers/status' && req.method==='GET')return json(res,200,{subscriptions:configStatuses,sites:tvboxSites.filter(site=>!isCatSetupSite(site)).map(site=>({key:site.key,name:site.name,api:site.api,configId:site.configId,...nodeCrawlerStatus(site)}))});
 
-  if (pathname === "/api/cloud/accounts" && req.method === "GET") return json(res, 200, withCatAccountStatus(await cloudHost.call({action:"catalog"})));
+  if (pathname === "/api/cloud/accounts" && req.method === "GET") {
+    // 列表超过一个巡检周期没刷新过，就在后台补一次；本次先返回现有状态，
+    // 前端刷新后即可看到新状态与"上次通过"的时间戳。
+    if (!accountCheck.running && Date.now() - accountCheck.lastRunAt > ACCOUNT_CHECK_HOURS * 3600 * 1000) {
+      void revalidateCloudAccounts('stale-read');
+    }
+    const catalog = withCatAccountStatus(await cloudHost.call({action:"catalog"}));
+    return json(res, 200, {
+      ...catalog,
+      accountCheck: {
+        lastRunAt: accountCheck.lastRunAt,
+        running: accountCheck.running,
+        intervalHours: ACCOUNT_CHECK_HOURS,
+        results: accountCheck.results
+      }
+    });
+  }
   if (pathname === "/api/cloud/gateway" && req.method === "GET") return json(res,200,await cloudHost.call({action:"gateway-status"}));
   if (pathname === "/api/cloud/accounts" && req.method === "POST") {
     const body = await readJsonBody(req);
@@ -1300,6 +1708,27 @@ async function handler(req, res) {
     if(body.action==='login'&&result.accounts?.some(account=>account.id===body.id&&account.provider==='tianyi'))log('天翼登录结果',{state:result.state,verificationType:result.verificationType||'',providerMessage:result.message});
     if(body.action==='tianyi-sms-send')log('天翼短信发送结果',{sent:result.sent===true,providerCode:result.code??0,providerMessage:result.message});
     if(catNodeEnabled() && (['save','delete','enable','disable'].includes(body.action)||['login','tianyi-sms-submit'].includes(body.action)&&result.state==='valid'||body.action==='auth-poll'&&result.state==='complete'))scheduleAccountSync();
+    // 添加网盘 / 重新登录成功后立即校验，前端拿到的就是最新状态（不需要再点「检查」）。
+    if(['save','auth-poll','tianyi-sms-submit','login'].includes(body.action) &&
+      (body.action!=='auth-poll' || result.state==='complete')){
+      result=await autoValidateAfterLogin(body,result);
+    }
+    // 手动「检查」：把这一个账号的实时结果合并进巡检快照，页面上"上次校验"能立刻更新，
+    // 不用等下一轮定时的全量巡检。
+    if(['validate','login'].includes(body.action)&&result.accounts){
+      const checked=result.accounts.find(item=>item.id===body.id);
+      if(checked){
+        const entry={
+          id: checked.id, provider: checked.provider, name: checked.name,
+          state: checked.state, message: checked.validationMessage || result.message || '',
+          previousState: checked.state, previousValidatedAt: Number(checked.validatedAt)||0, source: 'manual-check',
+          manual: true, manualAt: Date.now()
+        };
+        accountCheck.results = [...accountCheck.results.filter(item=>item.id!==checked.id), entry]
+          .sort((left,right)=>String(left.name).localeCompare(String(right.name)));
+        if(accountCheck.lastRunAt===0)accountCheck.lastRunAt=Date.now();
+      }
+    }
     return json(res, 200, result.accounts?withCatAccountStatus(result):result);
   }
   if (pathname === "/api/cloud/inspect" && req.method === "POST") return json(res, 200, await cloudHost.call({...await readJsonBody(req),action:"inspect"}));
@@ -1323,6 +1752,7 @@ async function handler(req, res) {
     const request = await readJsonBody(req);
     return json(res, 200, await tvboxPlaybackFallback(req, request));
   }
+  // 服务端择优（/api/best）已删除：App 点哪个源就解析哪个源。
   // OKBOX appends a `.m3u8` suffix to the bridge playlist URL it requests; accept
   // it on the same handler so the first play does not 404 and rebuild the session.
   if ((req.method === "GET" || req.method === "HEAD") && (pathname === "/api/media" || pathname === "/api/media.m3u8")) {
@@ -1436,4 +1866,18 @@ server.keepAliveTimeout = 65000;
 server.headersTimeout = 66000;
 server.requestTimeout = 0;
 server.listen(PORT, HOST, () => log("tvbox-lite started", { host: HOST, port: PORT, config: CONFIG_PATH }));
+// 网盘账号有效期巡检：启动跑一次 + 每 6 小时一次。
+scheduleAccountCheck();
+// 冷启动预热：cat 运行时是"第一次被访问才拉起子进程"的，容器刚重启时
+// 第一个目录请求要额外背几秒的启动开销，App 侧就表现为开页转圈。
+// 这里在启动 3 秒后悄悄把第一个网关源的 home 拉一遍（失败只记日志），
+// 用户真正点进来时运行时已经是热的，home 还能直接命中下面那层缓存。
+setTimeout(()=>{
+  const site=tvboxSites.find(item=>isDockerExecutableTvboxSite(item));
+  if(!site)return;
+  catNodeRequest(site,{action:'home'},remoteFetch).then(value=>{
+    spiderCacheSet(spiderCacheKey(site,{action:'home'}),value);
+    log('启动预热完成',{site:site.name});
+  }).catch(error=>log('启动预热失败',{status:502,code:error.code,site:site.name}));
+},3000);
 

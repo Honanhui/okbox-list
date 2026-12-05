@@ -17,7 +17,7 @@ export function assertMediaTarget(value){
 // 注意：成功返回的路径必须保留 close 监听 —— 播放器断开时要靠它取消
 // 上游 body 下载（seek/断开取消旧下载）。
 const RETRYABLE_STATUS = new Set([500, 502, 503, 504, 522, 524]);
-export async function fetchMediaUpstream(fetcher,url,options,res,headerTimeout=30000,retries=0){
+export async function fetchMediaUpstream(fetcher,url,options,res,headerTimeout=30000,retries=0,retryableStatus=RETRYABLE_STATUS){
  assertMediaTarget(url);
  const retryable = retries > 0 && (options.method || 'GET') !== 'POST';
  for(let attempt=0;;attempt++){
@@ -27,7 +27,7 @@ export async function fetchMediaUpstream(fetcher,url,options,res,headerTimeout=3
   try{
    const response=await fetcher(url,{...options,signal:controller.signal});
    assertMediaTarget(response.url||url);
-   if(retryable && attempt < retries && RETRYABLE_STATUS.has(response.status)){
+   if(retryable && attempt < retries && retryableStatus.has(response.status)){
     // 排空并释放这条上游连接，退避后重试一次。
     try { await response.arrayBuffer(); } catch {}
     clearTimeout(timer); res.removeListener('close',closed);

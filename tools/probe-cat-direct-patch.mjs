@@ -1,0 +1,21 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import {execFileSync} from 'node:child_process';
+import {patchCatDirectLink} from '../runtime/cat-direct-link.mjs';
+
+const source = process.argv[2];
+const original = fs.readFileSync(source, 'utf8');
+const patched = patchCatDirectLink(original, { token: 'probe-token' });
+console.log('enabled=' + patched.enabled + ' reason=' + patched.reason);
+if (!patched.enabled) process.exit(2);
+console.log('route-count=' + (patched.source.match(/\/__okbox\/direct\//g) || []).length);
+console.log('table-count=' + (patched.source.match(/__okboxDirect/g) || []).length);
+console.log('size-delta=' + (patched.source.length - original.length));
+const dir = path.join(os.tmpdir(), 'okbox-direct-probe');
+fs.mkdirSync(dir, {recursive: true});
+const target = path.join(dir, 'index.js');
+fs.writeFileSync(target, patched.source);
+fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({type: 'commonjs'}));
+execFileSync(process.execPath, ['--check', target], {stdio: 'inherit'});
+console.log('syntax=ok path=' + target);

@@ -7,7 +7,7 @@ const start=source.indexOf('async function bridgeTvboxSpider('),end=source.index
 assert.ok(start>0&&end>start);
 function fixture(overrides={}){
  const events=[];let release;const pending=new Promise(resolve=>release=resolve);
- const context={isDockerExecutableTvboxSite:()=>true,isDj92Site:()=>false,aliShare:()=>false,createError:(status,message)=>Object.assign(Error(message),{status}),pendingAccountSync:pending,syncCatAccounts:async base=>events.push(['sync',base]),catNodeRequest:async(site,request)=>{events.push(['request',request.action]);return{list:[]}},remoteFetch(){},tvboxResult:x=>x,rewriteCatPosters:x=>x,publicBaseUrl:()=>'',mediaToken:()=>'',...overrides};
+ const context={isDockerExecutableTvboxSite:()=>true,isDj92Site:()=>false,aliShare:()=>false,createError:(status,message)=>Object.assign(Error(message),{status}),pendingAccountSync:pending,syncCatAccounts:async base=>events.push(['sync',base]),catAccountSyncAt:new Map(),spiderCacheKey:()=>'',spiderCacheGet:()=>null,spiderCacheSet:()=>{},catNodeRequest:async(site,request)=>{events.push(['request',request.action]);return{list:[]}},remoteFetch(){},tvboxResult:x=>x,rewriteCatPosters:x=>x,publicBaseUrl:()=>'',mediaToken:()=>'',setTimeout,clearTimeout,log:()=>{},...overrides};
  return{events,release,run:vm.runInNewContext(source.slice(start,end)+';bridgeTvboxSpider',context)};
 }
 test('Native catalogue actions wait for account updates and sync before requesting protected content',async()=>{

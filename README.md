@@ -243,3 +243,83 @@ Cat 内部服务为 `127.0.0.1:9988`，无需对外开放。公网部署应配�
 
 
 GitHub 私有订阅：支持 github://Token@github.com/账号/仓库/文件.js.md5，可用 ?ref=main 指定分支。详细步骤见 [GitHub 私有订阅与 Token 教程](GITHUB-PRIVATE-SUBSCRIPTION.md)。
+
+## AList 直连源（可选）
+
+和 alist-tvbox 一样：网盘解析和换链交给 AList，**播放字节不经过本网关**。
+配好后源列表里会多出「AList 网盘」，播放走 AList 的 `/d/` 直链（网盘支持直连时是 302）。
+
+```bash
+docker run -d --name alist -p 5244:5244 \
+  -v /volume1/docker/alist:/opt/alist/data xhofe/alist:latest
+# 首次启动日志里有一行 “initial password is: xxxx”，用 admin + 该密码登录
+# 后台 → 存储 → 添加：驱动选夸克/百度/UC/115 等，挂载路径例如 /quark
+```
+
+网关侧环境变量：
+
+| 变量 | 说明 | 例 |
+| --- | --- | --- |
+| `OKBOX_ALIST_URL` | AList 地址，配了才启用 | `http://192.168.1.8:5244` |
+| `OKBOX_ALIST_TOKEN` | AList 后台「设置 → 其他 → 令牌」 | `alist-xxxx` |
+| `OKBOX_ALIST_ROOT` | 对外暴露的根目录 | `/` 或 `/quark` |
+| `OKBOX_ALIST_MODE` | `direct`（默认）直链直给；`302` 借 AList 跳一次 | `direct` |
+| `OKBOX_ALIST_HEADERS` | 直链需要的 Referer/UA，JSON | `{"Referer":"https://pan.quark.cn"}` |
+
+播放链路：参照 AList 的换链模式，而不是照搬它的 302 动作。AList 必须回 302 是因为它伺候的
+是别人的播放器，只认一个 URL；我们的客户端能直接收地址，所以就少这一跳。
+
+```
+direct（默认）
+手机播放器 ──① 拿地址──> 网关（只返回字符串，不碰字节）
+手机播放器 ──② 拉流────> 网盘 CDN（4K 码率全部走手机自己的带宽，0 跳转）
+
+302（OKBOX_ALIST_MODE=302，或驱动不给直链时自动退化）
+手机播放器 ──① 拿地址──> 网关
+手机播放器 ──② 请求────> AList /d/<path>?sign=…──③ 302──> 网盘 CDN ──④ 拉流
+```
+
+三种形态的边界：
+
+| 源 | 网关给播放器什么 | 字节走哪 |
+| --- | --- | --- |
+| AList 源（网盘驱动） | 网盘 CDN 直链 `raw_url` | 手机 ⇄ CDN，不过 NAS |
+| AList 源（驱动不给直链/开了 302） | `/d/<path>?sign=` | 手机 ⇄ CDN，NAS 只回一次 302 |
+| cat 订阅源（默认） | **网盘 CDN 真实地址** | 手机 ⇄ CDN，不过 NAS |
+
+实测（本机 AList v3 + Local 驱动，两种模式都测）：`/api/fs/list` 列目录、`/api/fs/get` 取
+`raw_url`/`sign`；`direct` 模式 `player` 返回 `raw_url`，`302` 模式返回 `/d/…?sign=`，
+两者 Range 请求都是 **206**。Local 驱动没有 CDN，AList 自己吐字节（`/p/`）；
+换成夸克/百度/UC/115 等网盘驱动后，返回的就是网盘 CDN 的直链。
+
+## cat 源直连（默认开启）
+
+FantaPlayer 把 cat 打包在手机里，cat 的播放地址是 `${runtimeBase}/proxy/<provider>/<uuid>`，
+字节走手机本机回环，所以看起来"直连"。cat 挪到 NAS 之后，同一个地址就变成
+"手机 → NAS → CDN"。差别不在解码，只在这一跳。
+
+网关的做法是把 uuid 换成网盘真实地址，播放器直接连 CDN：
+
+```
+手机 ──① player──> 网关 ──② play──> cat（NAS）
+                                └─ ③ 只读接口取回 {真实地址, UA/Referer}
+手机 ──④ 拉流──────────────────────────────> 网盘 CDN
+```
+
+- 运行时补丁 `runtime/cat-direct-link.mjs` 在 cat bundle 里加两处：建档时把
+  `{url, headers}` 记进全局表；在 `/proxy/:provider/:sessionId` 同一处挂
+  `GET /__okbox/direct/:id`（默认要求 `OKBOX_DIRECT_TOKEN`）。
+- 网关先用 `Range: bytes=0-1` 探一次，**再裸探一次**（不带 UA/Referer）：
+  两次都 200/206 才下发直链。只带头发能过的是防盗链源，继续走 `/api/media`，
+  由网关替它补头，避免"网关能拉、手机 403"。
+- cookie / authorization 永不下发，只透传 UA、Referer、Origin、Accept。
+
+环境变量：
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `OKBOX_CAT_DIRECT` | `1` | 设 `0` 关闭，全部回退 `/api/media` 代理 |
+| `OKBOX_DIRECT_TOKEN` | 空 | 网关与 cat-node 两侧填同一个值；空则不校验 |
+
+普通网页源（play 直接给绝对地址）同样走"探活后直发"，不再无条件包一层代理。
+`/api/media` 保留为兜底，播放失败时可把 `OKBOX_CAT_DIRECT=0` 快速回滚。
