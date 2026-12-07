@@ -46,10 +46,24 @@ public final class CloudAccountValidator {
         } catch (VerificationRequiredException error) {
             return CloudAccountStore.setVerification(id, error.getMessage(), error.url);
         } catch (Exception error) {
-            String message = error.getMessage();
-            if (message == null || message.isBlank()) message = "网盘服务未返回有效结果";
-            return CloudAccountStore.setValidation(id, "invalid", message);
+            return CloudAccountStore.setValidation(id, "invalid", friendlyError(error, "网盘服务未返回有效结果"));
         }
+    }
+
+    /**
+     * 2026-12-06 现场：115 Cookie 校验超时把 okhttp 的英文异常消息（如 "timeout"）
+     * 原样透传到前端，用户看到一闪而过的英文报错还以为登录失败。这里把常见的
+     * 网络层异常统一翻译成中文，业务异常（校验失败等）保持原有中文消息不变。
+     */
+    static String friendlyError(Throwable error, String fallback) {
+        String message = error.getMessage();
+        if (message == null || message.isBlank()) return fallback;
+        String lower = message.toLowerCase();
+        if (lower.contains("timeout") || lower.contains("timed out")) return "网盘校验请求超时，请检查网络后重试";
+        if (lower.contains("connection reset") || lower.contains("connection refused") || lower.contains("broken pipe")) return "无法连接网盘服务器，请稍后重试";
+        if (lower.contains("unable to resolve") || lower.contains("unknownhost")) return "无法解析网盘服务器地址，请检查网络或 DNS 设置";
+        if (lower.contains("ssl") || lower.contains("certificate")) return "网盘服务器安全连接（SSL）校验失败，请检查网络环境";
+        return message;
     }
 
     /** Explicit sign-in path. Account-card checks must continue to use {@link #validate(String)}. */
@@ -57,7 +71,7 @@ public final class CloudAccountValidator {
         JSONObject account = CloudAccountStore.account(id);
         if ("tianyi".equals(account.optString("provider"))) {
             try { return CloudTianyi.login(id); }
-            catch (Exception error) { return CloudAccountStore.setValidation(id, "invalid", error.getMessage() == null ? "天翼登录失败" : error.getMessage()); }
+            catch (Exception error) { return CloudAccountStore.setValidation(id, "invalid", friendlyError(error, "天翼登录失败")); }
         }
         if (!"thunder".equals(account.optString("provider"))) return validate(id);
         JSONObject secret = account.optJSONObject("secret");
@@ -67,9 +81,7 @@ public final class CloudAccountValidator {
         } catch (VerificationRequiredException error) {
             return CloudAccountStore.setVerification(id, error.getMessage(), error.url);
         } catch (Exception error) {
-            String message = error.getMessage();
-            if (message == null || message.isBlank()) message = "迅雷登录未返回有效结果";
-            return CloudAccountStore.setValidation(id, "invalid", message);
+            return CloudAccountStore.setValidation(id, "invalid", friendlyError(error, "迅雷登录未返回有效结果"));
         }
     }
 

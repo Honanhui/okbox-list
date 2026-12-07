@@ -104,11 +104,12 @@ export async function probePlayable({ url, headers, fetcher, signal, timeoutMs =
  */
 const CLIENT_HEADER_FIELDS = ['user-agent', 'referer', 'origin'];
 
-export function toHeaderFields(headers) {
+export function toHeaderFields(headers, extraKeys = []) {
   if (!headers || typeof headers !== 'object') return '';
+  const allow = [...CLIENT_HEADER_FIELDS, ...extraKeys.map((key) => String(key).toLowerCase())];
   const parts = [];
   for (const [key, value] of Object.entries(headers)) {
-    if (!CLIENT_HEADER_FIELDS.includes(String(key).toLowerCase())) continue;
+    if (!allow.includes(String(key).toLowerCase())) continue;
     const text = String(value ?? '').trim();
     if (!text || /[\r\n,]/.test(text)) continue;
     parts.push(`${key}: ${text}`);

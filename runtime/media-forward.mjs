@@ -1,6 +1,3 @@
-import {Readable} from 'node:stream';
-import {pipeline} from 'node:stream/promises';
-
 export function assertMediaTarget(value){
  const url=new URL(value);let path;try{path=decodeURIComponent(url.pathname);}catch{throw Error('媒体路径编码无效');}
  if(/^\/cloud\/(?:credential(?:\/|$)|tokenm(?:\/|$)|config(?:\/|$))/.test(path)||/^\/__okbox\/credential(?:\/|$)/.test(path)||/^\/website\/api\/credential(?:\/|$)/.test(path))throw Error('内部凭据接口不能作为媒体地址');
@@ -44,7 +41,30 @@ export async function fetchMediaUpstream(fetcher,url,options,res,headerTimeout=3
   await new Promise(resolve => setTimeout(resolve, 300 + attempt * 400));
  }
 }
-export async function forwardMediaBody(upstream,res){
+export async function forwardMediaBody(upstream,res,idleTimeoutMs=0,onIdle=null){
  if(!upstream.body)return res.end();
- await pipeline(Readable.fromWeb(upstream.body),res);
+ // 2026-12-06 现场真机日志：cat 代理的流在数据末端既不给数据也不回 EOF，
+ // mpv 卡死在续播点（画面停、暂停/拖动全部无响应），App 的断流自愈链
+ // 不会触发（mpv 没报 END_FILE）。空闲看门狗：上游连续 idleTimeoutMs
+ // 毫秒没有给出任何字节就取消上游并结束响应，把"无声挂起"变成一次
+ // 提前 EOF，交给播放器/App 的既有恢复链路处理。0 表示不启用。
+ const reader=upstream.body.getReader();
+ let timer=null;
+ const kill=()=>{try{reader.cancel();}catch{}try{res.destroy();}catch{}if(onIdle)try{onIdle();}catch{}};
+ const arm=()=>{if(idleTimeoutMs>0){clearTimeout(timer);timer=setTimeout(kill,idleTimeoutMs);}};
+ try{
+  arm();
+  while(true){
+   const {done,value}=await reader.read();
+   arm();
+   if(done)break;
+   if(!res.write(value)){await new Promise(resolve=>res.once('drain',resolve));if(res.destroyed)break;}
+  }
+  clearTimeout(timer);
+  if(!res.writableEnded&&!res.destroyed)res.end();
+ }catch(error){
+  clearTimeout(timer);
+  try{reader.cancel();}catch{}
+  if(!res.destroyed)res.destroy(error);
+ }
 }

@@ -870,6 +870,13 @@ async function subscriptionAction(body) {
     startCatalogRefresh();
     return { ...subscriptionCatalog(), accepted: true };
   }
+  // 2026-12-06：后台"查看站点"按钮没有实际作用，改为按源"刷新站点"——
+  // 只重新抓取指定订阅，不整体重刷，速度更快也不会打断其它源的缓存。
+  if (body.action === "refresh") {
+    if (id && !config.configUrls.some(item => item.id === id)) throw createError(404, "订阅源不存在");
+    startCatalogRefresh(id);
+    return { ...subscriptionCatalog(), accepted: true };
+  }
   throw createError(400, "未知订阅操作");
 }
 
@@ -1232,12 +1239,32 @@ async function bridgeTvboxRuntimePlayer(req,request,site){
  // 判定只看"带上播放器会带的这几个头能不能拿到 200/206"，不再要求裸连也通
  // —— 防盗链源本来就只认 Referer/UA，裸探失败不代表手机播不了。
  if(CAT_DIRECT_ENABLED&&!isOwnMediaUrl(req,url)&&!/\/(proxy|api\/media)\//.test(new URL(url).pathname)){
-  const safe=pickPlayHeaders(normalizeHttpHeaders(value.header||value.headers));
+  const allHeaders=normalizeHttpHeaders(value.header||value.headers);
+  const safe=pickPlayHeaders(allHeaders);
   if(await probePlayable({url,headers:safe,fetcher:remoteFetch,signal:AbortSignal.timeout(7000)})){
    const directResult=mediaClientResult({...value,url},url);
    const headerFields=toHeaderFields(safe);
    if(headerFields)directResult.headerFields=headerFields;
    log('直连下发',{site:site.name,host:(()=>{try{return new URL(url).host;}catch{return '';}})()});
+   return directResult;
+  }
+  // 2026-12-06 夸克极速现场：转码 CDN（video-play-c-*.pds.quark.cn）只认 Cookie，
+  // SAFE_PLAY_HEADERS 不含 cookie 导致探活 403，静默落回 /api/media 令牌壳，
+  // 又踩回"playback-end 重置会话 → 令牌 404 → 取流中断"的老坑。
+  // 补上 Cookie 再探一次：能过就直链下发，Cookie 只随播放地址进用户自己的
+  // 播放器（mpv http-header-fields），不出网关、不落盘。
+  const withCookie={...safe};
+  for(const [key,val] of Object.entries(allHeaders)){
+   if(String(key).toLowerCase()!=='cookie')continue;
+   const text=String(val??'').trim();
+   if(text&&!/[\r\n]/.test(text))withCookie[key]=text;
+  }
+  if(Object.keys(withCookie).length>Object.keys(safe).length
+   &&await probePlayable({url,headers:withCookie,fetcher:remoteFetch,signal:AbortSignal.timeout(7000)})){
+   const directResult=mediaClientResult({...value,url},url);
+   const headerFields=toHeaderFields(withCookie,['cookie']);
+   if(headerFields)directResult.headerFields=headerFields;
+   log('直连下发',{site:site.name,host:(()=>{try{return new URL(url).host;}catch{return '';}})(),cookieProbe:'1'});
    return directResult;
   }
  }
@@ -1561,7 +1588,7 @@ async function proxyMediaToken(req, res, token) {
   }
   res.writeHead(upstream.status, outputHeaders);
   if (req.method === "HEAD" || !upstream.body) return res.end();
-  await forwardMediaBody(upstream,res);
+  await forwardMediaBody(upstream,res,15000,()=>log('媒体上游空闲超时',{path:String(req.url||'').slice(0,80)}));
 }
 
 // Cat 运行时播放地址的公网透传（/r/<rid>/spider/.../proxy/...?pst=…）。
@@ -1607,7 +1634,11 @@ async function handleCatRuntimeProxy(req, res, pathname, search) {
   }
   res.writeHead(upstream.status, outputHeaders);
   if (req.method === "HEAD" || !upstream.body) return res.end();
-  await forwardMediaBody(upstream, res);
+  // 15 秒上游空闲看门狗：cat 代理在数据末端可能既不给数据也不回 EOF（真机
+  // 现场播放卡死在续播点），这里把无声挂起转成提前 EOF，触发 App 重新解析。
+  await forwardMediaBody(upstream, res, 15000, () => {
+    log("媒体上游空闲超时", { path: pathname.slice(0, 80) });
+  });
 }
 
 function subscriptionConfig(req, requestedId) {
