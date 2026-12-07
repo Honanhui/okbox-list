@@ -14,6 +14,8 @@ RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 COPY server.js ./
 COPY public/index.html ./public/index.html
 COPY runtime/*.mjs ./runtime/
+# vod-guard.cjs 是 cat 子进程的预加载护栏（缺失分片不再无限重试），必须进镜像。
+COPY runtime/*.cjs ./runtime/
 COPY runtime/ali-source/util/service-error-code.js ./runtime/ali-source/util/service-error-code.js
 COPY runtime/cloud/src ./runtime/cloud/src
 COPY runtime/cloud/lib ./runtime/cloud/lib

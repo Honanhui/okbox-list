@@ -31,8 +31,9 @@ import {resolvePlayerPage,streamTsMedia} from './runtime/player-page.mjs';
 import {catNodeEnabled,catNodeCatalog,catNodeRequest,catNodeDanmaku,isCatNodeSubscription,nodeCrawlerStatus} from './runtime/cat-node-client.mjs';
 import {createCatAccountSync,catSyncProviders} from './runtime/cat-account-sync.mjs';
 import {createAlistSite} from './runtime/alist-site.mjs';
-import {createDirectLinkResolver,probePlayable,pickPlayHeaders,confirmHeaderless} from './runtime/cat-direct-link.mjs';
+import {createDirectLinkResolver,probePlayable,pickPlayHeaders,toHeaderFields} from './runtime/cat-direct-link.mjs';
 import { fileURLToPath } from "node:url";
+import { loadMediaTokenSecret, createMediaTokenCodec } from "./runtime/media-token.mjs";
 import { CloudHost } from "./runtime/cloud-host.mjs";
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -286,13 +287,19 @@ const ADMIN_TOKEN = String(process.env.ADMIN_TOKEN || "").trim();
 const VERSION = "0.5";
 // 构建标记：同版本号可能有多次构建（例如 0.5 的解析表修订），部署后一眼能确认
 // 跑的是哪一份产物，不用猜。
-const BUILD = String(process.env.BUILD_TAG || "2026-12-01-parse").trim();
+const BUILD = String(process.env.BUILD_TAG || "2026-12-06-direct").trim();
 const TVBOX_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36";
 const TVBOX_ACCEPT = "application/json, text/plain, */*";
 const TVBOX_HEADERS = { accept: TVBOX_ACCEPT, "accept-language": "zh-CN,zh;q=0.9", "user-agent": TVBOX_USER_AGENT };
 const startedAt = Date.now();
 const logs = [];
-const mediaTokens = new Map();
+// 媒体令牌：自包含 HMAC 签名（见 runtime/media-token.mjs 的注释）。
+// 以前令牌是纯内存 Map 的键，网关一重启整张表就清空，手机里已经拿到的
+// /api/media?token=... 全部 404「播放地址已过期」，正在播的片子当场断流——
+// 2026-12-05 生产日志 14:07:21、14:29:00~01 两批共 20 条 404 就是重启导致的。
+// 现在令牌自带地址/请求头/过期时间，重启后密钥不变就能继续验签。
+// 密钥落盘 data/media-token.secret；多实例部署用 MEDIA_TOKEN_SECRET 统一指定
+// （换密钥会让所有已下发地址立即失效）。
 const mediaPlaylistEntries = new Set();
 // A finished VOD playlist is re-signed for every request, so each re-read
 // invalidates the segment URLs the player is already using; a seek or a
@@ -310,6 +317,20 @@ const MEDIA_TOKEN_TTL_MIN = (() => {
   return Number.isFinite(value) && value > 0 ? value : 720;
 })();
 const MEDIA_TOKEN_TTL_MS = MEDIA_TOKEN_TTL_MIN * 60 * 1000;
+// 令牌编解码器：签名密钥落盘在 data 目录，重启不换密钥，所以重启后已经
+// 下发给播放器的 /api/media 地址仍然有效（见 runtime/media-token.mjs）。
+const mediaTokenCodec = createMediaTokenCodec({
+  secret: loadMediaTokenSecret({
+    envValue: process.env.MEDIA_TOKEN_SECRET,
+    dataDir: path.dirname(CONFIG_PATH),
+    onError: (error) => {
+      try {
+        log("媒体令牌密钥落盘失败", { status: 500, code: error && error.code });
+      } catch {}
+    }
+  }),
+  ttlMs: MEDIA_TOKEN_TTL_MS
+});
 let tvboxSites = [];
 // cat 网盘源直连：cat 的播放地址是 /proxy/<provider>/<uuid>，真实 CDN 地址藏在
 // cat 子进程内存里。运行时补丁给它加了一个只读接口，这里把 uuid 换成真实地址，
@@ -1150,19 +1171,15 @@ function bridgeSource(site) {
   };
 }
 
+// 令牌编解码全部交给 runtime/media-token.mjs：
+// issue() 生成自包含签名令牌，resolve() 验签还原 entry（重启后仍有效）。
 function mediaToken(entry) {
-  const token = crypto.randomBytes(18).toString("base64url");
-  mediaTokens.set(token, { ...entry, expiresAt: Date.now() + MEDIA_TOKEN_TTL_MS });
-  return token;
+  return mediaTokenCodec.issue(entry);
 }
 
 function getMediaToken(token) {
-  const entry = mediaTokens.get(String(token || ""));
-  if (!entry || entry.expiresAt <= Date.now()) {
-    mediaTokens.delete(String(token || ""));
-    throw createError(404, "播放地址已过期，请重新打开视频");
-  }
-  entry.expiresAt = Date.now() + MEDIA_TOKEN_TTL_MS;
+  const entry = mediaTokenCodec.resolve(token);
+  if (!entry) throw createError(404, "播放地址已过期，请重新打开视频");
   return entry;
 }
 
@@ -1177,6 +1194,9 @@ function isOwnMediaUrl(req,url){
 }
 
 async function bridgeTvboxRuntimePlayer(req,request,site){
+ // 记住这个站点落在哪个 cat 运行时上：播放结束时只重置这一个，避免全量
+ // 重置把别的会话一起打断（2026-12-05 23:02 现场就是 4 个运行时被一起杀）。
+ if(!isDj92Site(site)&&!aliEpisode(request.id))rememberCatRuntime(site);
  if(!isDj92Site(site)&&!aliEpisode(request.id)){await pendingAccountSync;await syncCatAccounts(site.runtimeBase);}
  let value;
  try{
@@ -1197,24 +1217,47 @@ async function bridgeTvboxRuntimePlayer(req,request,site){
  if(CAT_DIRECT_ENABLED&&/\/proxy\/[A-Za-z0-9_]+\/[0-9a-fA-F-]{16,64}/.test(url)){
   const direct=await resolveCatDirectLink({proxyUrl:url,signal:req?.signal?AbortSignal.any([req.signal,AbortSignal.timeout(9000)]):AbortSignal.timeout(9000)}).catch(()=>null);
   if(direct){
-   const directResult=mediaClientResult({...value,url:direct.url,headers:direct.headers},direct.url);
-   if(Object.keys(direct.headers||{}).length)directResult.headers=direct.headers;
+   const directResult=mediaClientResult({...value,url:direct.url},direct.url);
+   // 直连时把防盗链需要的头一起下发，App 会在 mpv 的 http-header-fields
+   // 里带上；否则百度/夸克 CDN 会 403，又得退回 NAS 代理。
+   if(direct.headerFields)directResult.headerFields=direct.headerFields;
    log('直连下发',{site:site.name,host:(()=>{try{return new URL(direct.url).host;}catch{return '';}})()});
    return directResult;
   }
+  // 直连拿不到也要留下痕迹：到底是子进程里没建档（查表 miss）还是探活没过，
+  // 2026-12-06 现场就是"补丁日志 direct=true 但查表 404"互相矛盾，靠这条定位。
+  else log('直连未命中',{site:site.name});
  }
  // 片源本身就给绝对地址（普通网页源/直链源）：同样直接下发，别再包一层代理。
- // 只有探得通（200/206）才下发，避免把防盗链失败的地址丢给播放器。
+ // 判定只看"带上播放器会带的这几个头能不能拿到 200/206"，不再要求裸连也通
+ // —— 防盗链源本来就只认 Referer/UA，裸探失败不代表手机播不了。
  if(CAT_DIRECT_ENABLED&&!isOwnMediaUrl(req,url)&&!/\/(proxy|api\/media)\//.test(new URL(url).pathname)){
-  const headers=normalizeHttpHeaders(value.header||value.headers);
-  const safe=pickPlayHeaders(headers);
-  if(await probePlayable({url,headers,fetcher:remoteFetch,signal:AbortSignal.timeout(7000)})&&
-     await confirmHeaderless({url,headers:safe,fetcher:remoteFetch,signal:AbortSignal.timeout(5000)})){
+  const safe=pickPlayHeaders(normalizeHttpHeaders(value.header||value.headers));
+  if(await probePlayable({url,headers:safe,fetcher:remoteFetch,signal:AbortSignal.timeout(7000)})){
    const directResult=mediaClientResult({...value,url},url);
+   const headerFields=toHeaderFields(safe);
+   if(headerFields)directResult.headerFields=headerFields;
    log('直连下发',{site:site.name,host:(()=>{try{return new URL(url).host;}catch{return '';}})()});
    return directResult;
   }
  }
+ // 最后的兜底分两类：
+ // ① cat 运行时的 /r/<rid>/… 地址：直接透传给播放器（/r/ 公网路由），
+ //    不再包 /api/media 令牌壳——运行时被 playback-end 重置后旧令牌指向的
+ //    会话立刻 404（2026-12-06 玩偶夸克现场），而 /r 地址自包含（pst）、
+ //    无令牌、child 重启后仍有效。
+ // ② 其它地址（HLS、普通代理源）：继续用令牌壳，行为不变。
+ try {
+  const parsed = new URL(url);
+  if (/^\/r\/[a-f0-9]{24}\//.test(parsed.pathname)) {
+   const proxyUrl = publicBaseUrl(req) + parsed.pathname + parsed.search;
+   const passthrough = mediaClientResult({ ...value, url: proxyUrl }, proxyUrl);
+   const headerFields = toHeaderFields(normalizeHttpHeaders(value.header || value.headers));
+   if (headerFields) passthrough.headerFields = headerFields;
+   log('运行时透传下发', { site: site.name });
+   return passthrough;
+  }
+ } catch {}
  const token=mediaToken({url,siteId:site.key,resourcePath:url,headers:normalizeHttpHeaders(value.header||value.headers),transform:value.mediaTransform});
  return mediaClientResult(value,publicBaseUrl(req)+'/api/media?token='+encodeURIComponent(token));
 }
@@ -1290,9 +1333,101 @@ async function bridgeTvboxSpider(req,request,site){
  if(cached)return tvboxResult(rewriteCatPosters(cached,site,url=>publicBaseUrl(req)+'/api/media?token='+
    encodeURIComponent(mediaToken({url,siteId:site.key,headers:{}}))));
  const value=isDj92Site(site)?await dj92Request(request,remoteFetch):await catNodeRequest(site,request,remoteFetch);
+ rememberCatRuntime(site);
  spiderCacheSet(cacheKey,value);
  return tvboxResult(rewriteCatPosters(value,site,url=>publicBaseUrl(req)+'/api/media?token='+
    encodeURIComponent(mediaToken({url,siteId:site.key,headers:{}}))));
+}
+
+// ---- Cat 运行时按播放事件重置（对齐 TVBox 的"干净实例"）----
+// 为什么需要：cat 的 vod_cache 在客户端中途断开后会留下僵尸下载任务，对着
+// 已删除的 .dl 每 0.3 秒重试且永不退出，最终把运行时拖到站点路由都 404
+// （2026-12-05 22:20~22:32 现场）。TVBox 把 cat 跑在手机进程里，退出播放
+// 就天然清空；我们的 cat 跑在 NAS 上长驻，必须显式清。
+// 规则：所有 /api/media 取流请求结束后，若连续 CAT_IDLE_RESET_MS 没有新的
+// 取流请求，就停子进程 + 清 vod_cache + 重新预热。暂停/缓冲期间播放器仍
+// 持有连接或会继续发请求，所以不会把正在看的片子掐断。
+// 默认 15 分钟，可用 OKBOX_CAT_IDLE_RESET_MIN 调整（最小 1 分钟）。
+// 为什么是 15 而不是 10：App 回前台在后台 ≥10 分钟时会先探活旧地址
+// （FOREGROUND_PROBE_BACKGROUND_MS=600000）。探活会打一次 /api/media，
+// 这里必须晚于它，否则两边在同一分钟抢跑——探活刚判活，运行时又被重置，
+// 用户按播放就吃一次 404。探活本身会把空闲计时推后，等于用户在场就不重置。
+// 惰性读取：模块顶层不碰 process，避免 vm 沙箱里的老测试报 process is not defined。
+let catIdleResetMsCache = 0;
+function catIdleResetMs() {
+  if (!catIdleResetMsCache) {
+    const minutes = Number(process.env.OKBOX_CAT_IDLE_RESET_MIN || 15);
+    catIdleResetMsCache = Math.max(60000, (Number.isFinite(minutes) && minutes > 0 ? minutes : 15) * 60 * 1000);
+  }
+  return catIdleResetMsCache;
+}
+let mediaInFlight = 0;
+let mediaIdleTimer = null;
+let mediaActiveSinceReset = false;
+
+function catLoaderBase() {
+  return String(process.env.CAT_NODE_URL || '').replace(/\/+$/, '');
+}
+
+// 从站点运行地址里取出 cat 运行时 id（.../r/<24hex>），用于"只重置真正用过
+// 的那个运行时"。全量重置 4 个运行时会把无关会话一起打断，而且预热要 30 秒
+// 以上（实测 fetch 超时）。
+const catRuntimeBySite = new Map();
+let lastCatRuntimeId = '';
+
+function rememberCatRuntime(site) {
+  const id = /\/r\/([a-f0-9]{24})/.exec(String(site?.runtimeBase || ''))?.[1];
+  if (!id) return '';
+  catRuntimeBySite.set(site.key, id);
+  lastCatRuntimeId = id;
+  return id;
+}
+
+async function resetCatRuntimes(reason, runtimeId) {
+  const base = catLoaderBase();
+  if (!base) return false;
+  try {
+    const response = await fetch(base + '/__okbox/reset', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(runtimeId ? { reason, id: runtimeId } : { reason }),
+      signal: AbortSignal.timeout(90000)
+    });
+    const result = await response.json().catch(() => ({}));
+    log('Cat运行时重置完成', { reason, runtimeId: runtimeId || 'all', status: response.status, reset: result.reset });
+    return response.ok;
+  } catch (error) {
+    log('Cat运行时重置失败', { reason, runtimeId: runtimeId || 'all', code: error.code || '', message: String(error.message || error).slice(0, 160) });
+    return false;
+  }
+}
+
+function noteMediaStart() {
+  mediaInFlight += 1;
+  mediaActiveSinceReset = true;
+  if (mediaIdleTimer) {
+    clearTimeout(mediaIdleTimer);
+    mediaIdleTimer = null;
+  }
+}
+
+function noteMediaEnd() {
+  mediaInFlight = Math.max(0, mediaInFlight - 1);
+  if (mediaInFlight > 0) return;
+  if (!mediaActiveSinceReset) return;
+  scheduleCatReset('idle', catIdleResetMs());
+}
+
+// 排一次延迟重置；Delay 期间只要来新的取流请求（noteMediaStart）就会被取消。
+// runtimeId 为空表示全量（只用在"确定没有任何会话"的空闲兜底上）。
+function scheduleCatReset(reason, delayMs, runtimeId) {
+  if (mediaIdleTimer) clearTimeout(mediaIdleTimer);
+  mediaIdleTimer = setTimeout(() => {
+    mediaIdleTimer = null;
+    if (mediaInFlight > 0) return;
+    mediaActiveSinceReset = false;
+    void resetCatRuntimes(reason, runtimeId || '');
+  }, delayMs);
 }
 
 async function bridgeSpider(req, request) {
@@ -1305,6 +1440,13 @@ async function bridgeSpider(req, request) {
 
 async function proxyMediaToken(req, res, token) {
   const entry = getMediaToken(token);
+  // 取流也要刷新"最近使用的运行时"：App 可能直接从历史记录起播（不再走
+  // /api/spider），只靠解析记录会错认目标运行时。
+  const residentRuntimeId = catRuntimeBySite.get(String(entry.siteId || ''));
+  if (residentRuntimeId) lastCatRuntimeId = residentRuntimeId;
+  // 播放会话标记：见 noteMediaStart/noteMediaEnd 的注释。
+  noteMediaStart();
+  res.on('close', noteMediaEnd);
   const headers = { ...(entry.headers || {}) };
   // An open-ended request from byte zero can be served as a full 200 response.
   // The source's PNG prefix must be removed before demuxers sniff the stream.
@@ -1420,6 +1562,52 @@ async function proxyMediaToken(req, res, token) {
   res.writeHead(upstream.status, outputHeaders);
   if (req.method === "HEAD" || !upstream.body) return res.end();
   await forwardMediaBody(upstream,res);
+}
+
+// Cat 运行时播放地址的公网透传（/r/<rid>/spider/.../proxy/...?pst=…）。
+// 2026-12-06 现场结论：直链探活失败时如果下发 /api/media 令牌壳，一旦运行时被
+// playback-end 重置，壳里的旧会话立即 404，播放器报"取流中断"。而 /r 地址是
+// 自包含的（pst 里带真实网盘地址），loader 会把 rid 路由到当前 child 端口，
+// child 重启后依然有效——这就是"无令牌、不依赖会话"的稳定播放地址。
+async function handleCatRuntimeProxy(req, res, pathname, search) {
+  const loaderOrigin = String(process.env.CAT_NODE_URL || "http://127.0.0.1:9988").replace(/\/+$/, "");
+  const target = `${loaderOrigin}${pathname}${search || ""}`;
+  const headers = {};
+  if (req.headers.range) headers.range = req.headers.range;
+  let upstream = await fetchMediaUpstream(mediaFetch, target, { method: req.method, headers, redirect: "follow" }, res, 90000, 0);
+  // 与 /api/media 同款保护：cat 缓存服务对"分片未落盘"回 404，重试到 8 秒
+  // 再判死；期间先试一次 pst 直连，块能自己取就不用等落盘。
+  const CAT_RETRYABLE = new Set([404, 500, 502, 503, 504, 522, 524]);
+  if (CAT_RETRYABLE.has(upstream.status) && req.method !== "POST") {
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline && !res.destroyed && !res.writableEnded && CAT_RETRYABLE.has(upstream.status)) {
+      try { await upstream.arrayBuffer(); } catch {}
+      if (CAT_DIRECT_ENABLED) {
+        const direct = await resolveCatDirectLink({ proxyUrl: target }).catch(() => null);
+        if (direct) {
+          const directHeaders = { ...direct.headers };
+          if (headers.range) directHeaders.range = headers.range;
+          upstream = await fetchMediaUpstream(mediaFetch, direct.url, { method: req.method, headers: directHeaders, redirect: "follow" }, res, 90000, 0);
+          break;
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      if (res.destroyed || res.writableEnded) return;
+      upstream = await fetchMediaUpstream(mediaFetch, target, { method: req.method, headers, redirect: "follow" }, res, 90000, 0);
+    }
+    if (CAT_RETRYABLE.has(upstream.status)) {
+      try { await upstream.arrayBuffer(); } catch {}
+      upstream = new Response(null, { status: 503, headers: { "retry-after": "1" } });
+    }
+  }
+  const outputHeaders = {};
+  for (const name of ["content-type", "content-length", "content-range", "accept-ranges", "last-modified", "etag", "retry-after"]) {
+    const value = upstream.headers.get(name);
+    if (value) outputHeaders[name] = value;
+  }
+  res.writeHead(upstream.status, outputHeaders);
+  if (req.method === "HEAD" || !upstream.body) return res.end();
+  await forwardMediaBody(upstream, res);
 }
 
 function subscriptionConfig(req, requestedId) {
@@ -1659,6 +1847,17 @@ async function handler(req, res) {
       uptimeMs: Date.now() - startedAt
     });
   }
+  // App 退出播放时的清理信号（不需要管理令牌）。延迟 15 秒重置 cat 运行时：
+  // 切集/换线会紧接着发新的取流请求，noteMediaStart 会取消这次重置。
+  if (pathname === "/__okbox/playback-end") {
+    if (catLoaderBase()) {
+      // 只重置本次播放真正用到的那个运行时。全量重置会把其它会话一起打断，
+      // 而且 4 个运行时同时预热实测超过 30 秒。
+      scheduleCatReset('client-stop', 15000, lastCatRuntimeId);
+      log('收到播放结束信号', { pendingMedia: mediaInFlight, runtimeId: lastCatRuntimeId || 'all' });
+    }
+    return json(res, 200, { ok: true });
+  }
   // OKBOX calls the Bridge protocol without the admin token.  Only the
   // management APIs are protected; source browsing and playback remain LAN
   // service APIs so the client can use them directly.
@@ -1757,6 +1956,10 @@ async function handler(req, res) {
   // it on the same handler so the first play does not 404 and rebuild the session.
   if ((req.method === "GET" || req.method === "HEAD") && (pathname === "/api/media" || pathname === "/api/media.m3u8")) {
     return proxyMediaToken(req, res, url.searchParams.get("token"));
+  }
+  // Cat 运行时播放地址公网透传：直链失败时的稳定兜底（见 handleCatRuntimeProxy）。
+  if ((req.method === "GET" || req.method === "HEAD") && /^\/r\/[a-f0-9]{24}\//.test(pathname)) {
+    return handleCatRuntimeProxy(req, res, pathname, url.search);
   }
   if (req.method === "GET" && pathname === "/api/media/info") {
     const entry = getMediaToken(url.searchParams.get("token"));
