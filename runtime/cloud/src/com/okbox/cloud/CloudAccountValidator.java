@@ -492,20 +492,58 @@ public final class CloudAccountValidator {
     }
 
     private static Map<String, String> thunderHeaders(String deviceId, boolean core, String clientId) {
+        // 2026-12-07 修复：扫码登录签发的是网页端 client 的 token，后续刷新/校验
+        // 必须沿用扫码时完全一致的网页指纹（Android TV + i.xunlei.com），不能混搭
+        // 安卓伪装 UA——指纹不一致会被迅雷风控判定为异常客户端并吊销 token。
+        if (CloudProviderQrService.THUNDER_LOGIN_CLIENT.equals(clientId)) {
+            Map<String, String> headers = new HashMap<>();
+            headers.put("Accept", "application/json;charset=UTF-8");
+            headers.put("x-client-id", clientId);
+            headers.put("x-sdk-version", "8.1.4");
+            headers.put("x-protocol-version", "301");
+            headers.put("x-client-version", "0.0.1");
+            headers.put("x-device-name", "OKBOX Bridge");
+            headers.put("x-device-model", "Android TV");
+            headers.put("x-os-version", "Android");
+            headers.put("x-platform-version", "10");
+            if (deviceId != null && deviceId.length() > 0) headers.put("x-device-id", deviceId);
+            headers.put("x-request-id", UUID.randomUUID().toString());
+            headers.put("Origin", "https://i.xunlei.com");
+            headers.put("Referer", "https://i.xunlei.com/");
+            return headers;
+        }
+        // 2026-12-07：版本伪装升级到 cat 蜘蛛同款 25.0.6.30/513006（旧版
+        // 8.31.0.9726/512000 风控更严，token 更容易被作废）。
         Map<String, String> headers = new HashMap<>();
-        headers.put("User-Agent", core ? "android-ok-http-client/xl-acc-sdk/version-5.0.12.512000"
-                : "ANDROID-com.xunlei.downloadprovider/8.31.0.9726 netWorkType/5G appid/40 deviceName/Xiaomi_M2004j7ac deviceModel/M2004J7AC OSVersion/12 protocolVersion/301 platformVersion/10 sdkVersion/512000 Oauth2Client/0.9 (Linux 4_14_186-perf-gddfs8vbb238b) (JAVA 0)");
+        headers.put("User-Agent", core ? "android-ok-http-client/xl-acc-sdk/version-5.1.3.513006"
+                : "ANDROID-com.xunlei.downloadprovider/25.0.6.30 netWorkType/WIFI appid/40 deviceName/Android_Android deviceModel/Android OSVersion/10 protocolVersion/301 platformVersion/10 sdkVersion/513006 Oauth2Client/0.9 (Linux 4_14_186-g844fd19c60e0) (JAVA 0)");
         headers.put("Accept", "application/json;charset=UTF-8");
         headers.put("x-device-id", deviceId);
         headers.put("x-client-id", clientId);
-        headers.put("x-client-version", "8.31.0.9726");
+        headers.put("x-client-version", "25.0.6.30");
         return headers;
+    }
+
+    /** 供 CloudTokenService 静默续期复用的 token 刷新头（client 与凭证配对）。 */
+    public static Map<String, String> thunderTokenHeaders(String deviceId, String clientId) {
+        Map<String, String> headers = thunderHeaders(deviceId, false, clientId);
+        headers.put("Content-Type", "application/json; charset=utf-8");
+        return headers;
+    }
+
+    /** 兼容旧调用（安卓 client 凭证）。 */
+    public static Map<String, String> thunderTokenHeaders(String deviceId) {
+        return thunderTokenHeaders(deviceId, "Xp6vsxz_7IYVw2BB");
     }
 
     private static void saveThunderToken(String deviceId, JSONObject current, JSONObject token) throws Exception {
         String access = first(token, "access_token");
         if (access.isEmpty()) throw new IllegalStateException("迅雷没有返回 access_token");
-        JSONObject values = new JSONObject().put("device_id", deviceId).put("access_token", access);
+        // 记录过期时间：CloudTokenService.ensureFresh 在取凭证时按它决定是否静默续期。
+        long expiresIn = token.optLong("expires_in", 0);
+        if (expiresIn <= 0) expiresIn = token.optLong("expiresIn", 7200);
+        JSONObject values = new JSONObject().put("device_id", deviceId).put("access_token", access)
+                .put("access_expires_at", System.currentTimeMillis() + Math.max(300, expiresIn) * 1000L);
         String refresh = first(token, "refresh_token");
         if (refresh.isEmpty()) refresh = first(current, "refresh_token");
         if (!refresh.isEmpty()) values.put("refresh_token", refresh);

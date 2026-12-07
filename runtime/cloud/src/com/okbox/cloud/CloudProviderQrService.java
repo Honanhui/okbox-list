@@ -51,7 +51,9 @@ final class CloudProviderQrService {
     // i.xunlei.com uses this account client for its QR login page.  The pan
     // client can issue a device code too, but the Xunlei app cannot resolve a
     // complete device record for that code and opens an empty device page.
-    private static final String THUNDER_LOGIN_CLIENT = "XW5SkOhLDjnOZP7J";
+    // 2026-12-07：改为包内可见，供 CloudAccountValidator/CloudTokenService 在
+    // 刷新与校验时做 client 配对（网页端 token 必须用同一 client 和网页指纹）。
+    static final String THUNDER_LOGIN_CLIENT = "XW5SkOhLDjnOZP7J";
     private static final String THUNDER_API = "https://xluser-ssl.xunlei.com";
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final Map<String, Session> SESSIONS = new ConcurrentHashMap<>();
@@ -217,7 +219,10 @@ final class CloudProviderQrService {
         if (!access.isEmpty()) {
             JSONObject values = new JSONObject().put("access_token", access)
                     .put("device_id", session.meta.optString("deviceId")).put("oauth_client_id", clientId)
-                    .put("user_id", first(result, "user_id", "sub")).put("expires_in", result.optLong("expires_in", 7200));
+                    .put("user_id", first(result, "user_id", "sub")).put("expires_in", result.optLong("expires_in", 7200))
+                    // 记录绝对过期时间：静默续期（ensureFresh）按它判断"临期才刷"，
+                    // 只存相对 expires_in 会导致每次取凭证都多余地刷新一次，放大风控暴露。
+                    .put("access_expires_at", System.currentTimeMillis() + Math.max(300, result.optLong("expires_in", 7200)) * 1000L);
             String refresh = first(result, "refresh_token");
             if (!refresh.isEmpty()) values.put("refresh_token", refresh);
             String tokenType = first(result, "token_type");
