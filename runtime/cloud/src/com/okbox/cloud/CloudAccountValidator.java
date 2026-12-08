@@ -76,6 +76,11 @@ public final class CloudAccountValidator {
         if (!"thunder".equals(account.optString("provider"))) return validate(id);
         JSONObject secret = account.optJSONObject("secret");
         if (secret == null) secret = new JSONObject();
+        // 2026-12-08：账密登录已按用户决策停用（风控必拦，cat 生态也只有短信登录）。
+        // 没有可用 token 时不再尝试账密，直接提示走扫码或短信验证码。
+        if (first(secret, "refresh_token", "refreshToken").isEmpty() && first(secret, "access_token", "token").isEmpty()) {
+            return CloudAccountStore.setValidation(id, "invalid", "迅雷账密登录已停用，请使用扫码登录或短信验证码登录");
+        }
         try {
             return CloudAccountStore.setValidation(id, "valid", loginThunder(secret));
         } catch (VerificationRequiredException error) {
@@ -383,7 +388,7 @@ public final class CloudAccountValidator {
             } catch (Exception refreshError) {
                 String message = refreshError.getMessage();
                 if (message == null || message.isBlank()) message = accessError == null ? "Token 无效" : accessError.getMessage();
-                throw new IllegalStateException("迅雷授权已失效，请重新登录获取 Token：" + message);
+                throw new IllegalStateException("迅雷授权已失效，请在后台用扫码或短信验证码重新登录：" + message);
             }
         }
         if (accessError != null) {
@@ -559,6 +564,123 @@ public final class CloudAccountValidator {
     private static String thunderDeviceSign(String deviceId) throws Exception {
         String sha = digest("SHA-1", deviceId + "com.xunlei.downloadprovider" + "40" + "34a062aaa22f906fca4fefe9fb3a3021");
         return "div101." + deviceId + md5(sha);
+    }
+
+    // ===== 2026-12-08 迅雷短信验证码登录（对齐 cat 蜘蛛 PanThunder：发码 + 验证码两步）=====
+    // cat 的实测稳定链路：安卓 client 全程一致（25.0.6.30/513006），sendsms(1000003)
+    // → smslogin(1000004) → sessionID 换 v1/auth/signin/token；无扫码、无账密登录。
+    // 账密登录持续触发风控/验证，按用户决策改为短信验证码（扫码登录保留）。
+    private static final java.util.Map<String, JSONObject> THUNDER_SMS_PENDING = new HashMap<>();
+
+    /** cat 同款登录公共体：sequenceNo 决定步骤（1000003 发码 / 1000004 验证码登录）。 */
+    private static JSONObject thunderLoginBase(String deviceId, String peerId, String sequenceNo) throws Exception {
+        return new JSONObject()
+                .put("protocolVersion", "301").put("sequenceNo", sequenceNo).put("platformVersion", "10")
+                .put("isCompressed", "0").put("appid", "40").put("clientVersion", "25.0.6.30")
+                .put("peerID", peerId).put("appName", "ANDROID-com.xunlei.downloadprovider")
+                .put("sdkVersion", "513006").put("devicesign", thunderDeviceSign(deviceId)).put("netWorkType", "WIFI")
+                .put("providerName", "NONE").put("deviceModel", "M2004J7AC").put("deviceName", "Xiaomi_M2004j7ac")
+                .put("OSVersion", "12").put("hl", "zh-CN").put("creditkey", "");
+    }
+
+    /** 2026-12-08：cat 的 loginHeaders 只有 content-type + 安卓 SDK UA，不带任何 x- 头。
+     *  多余的头会改变服务端指纹，smslogin 会报"Login status has expired"。 */
+    private static Map<String, String> thunderLoginHeaders() {
+        Map<String, String> headers = new HashMap<>();
+        headers.put("Content-Type", "application/json;charset=utf-8");
+        headers.put("User-Agent", "android-ok-http-client/xl-acc-sdk/version-5.1.3.513006");
+        return headers;
+    }
+
+    public static synchronized JSONObject thunderSmsSend(String id, String mobileRaw) throws Exception {
+        // 新账号（id 为空）也允许发码：会话挂在 provider 级，登录成功后自动创建账号
+        boolean hasAccount = id != null && !id.isEmpty();
+        if (hasAccount && !"thunder".equals(CloudAccountStore.account(id).optString("provider")))
+            throw new IllegalArgumentException("迅雷账号不存在");
+        String mobile = mobileRaw == null ? "" : mobileRaw.trim().replaceAll("[\\s-]+", "");
+        if (!mobile.matches("^1\\d{10}$")) throw new IllegalArgumentException("请输入正确的迅雷手机号");
+        JSONObject secret = hasAccount ? CloudAccountStore.secret(id) : CloudAccountStore.firstSecretForProvider("thunder");
+        // 设备指纹持久化：发码、验证码登录、后续静默续期必须用同一 deviceId/deviceSign
+        String deviceId = first(secret, "device_id");
+        if (deviceId.length() != 32) deviceId = md5(UUID.randomUUID().toString());
+        String peerId = first(secret, "peer_id");
+        if (peerId.length() != 32) peerId = (md5(UUID.randomUUID().toString()) + md5(UUID.randomUUID().toString())).substring(0, 32);
+        JSONObject body = thunderLoginBase(deviceId, peerId, "1000003");
+        body.put("mobile", mobile).put("register", "0");
+        JSONObject result;
+        try {
+            result = thunderPost("https://xluser-ssl.xunlei.com/xluser.core.login/v3/sendsms", body, thunderLoginHeaders());
+        } catch (Exception error) {
+            throw new IllegalStateException("短信发送失败：" + error.getMessage());
+        }
+        JSONObject pending = new JSONObject()
+                .put("id", id == null ? "" : id).put("mobile", mobile)
+                .put("sms_credit_key", first(result, "creditkey"))
+                .put("sms_token", first(result, "token"))
+                .put("sms_device_id", first(result, "deviceid", "deviceId"))
+                .put("device_id", deviceId).put("peer_id", peerId)
+                .put("sent_at", System.currentTimeMillis());
+        THUNDER_SMS_PENDING.put(hasAccount ? id : "thunder", pending);
+        CloudAccountStore.mergeProviderSecret("thunder", new JSONObject().put("device_id", deviceId).put("peer_id", peerId));
+        return new JSONObject().put("state", "verify").put("sent", true)
+                .put("message", "短信已发送，请填写验证码").put("retryAfter", 60)
+                .put("accounts", CloudAccountStore.summaries());
+    }
+
+    public static synchronized JSONObject thunderSmsSubmit(String id, String code, String name) throws Exception {
+        boolean hasAccount = id != null && !id.isEmpty();
+        String pendingKey = hasAccount ? id : "thunder";
+        JSONObject pending = THUNDER_SMS_PENDING.get(pendingKey);
+        if (pending == null) throw new IllegalStateException("请先发送短信验证码");
+        String smsCode = code == null ? "" : code.trim();
+        if (!smsCode.matches("[0-9]{4,8}")) throw new IllegalArgumentException("请填写短信验证码");
+        String deviceId = pending.getString("device_id");
+        String peerId = pending.getString("peer_id");
+        JSONObject body = thunderLoginBase(deviceId, peerId, "1000004");
+        body.put("mobile", pending.getString("mobile"))
+                .put("creditkey", pending.optString("sms_credit_key"))
+                .put("token", pending.optString("sms_token"))
+                .put("smsCode", smsCode).put("register", "0");
+        String smsDevice = pending.optString("sms_device_id");
+        // cat 同款：验证码登录的 devicesign 直接用发码接口返回的 deviceid 原值，
+        // 不要再二次派生——派生值与服务端会话不匹配会报"Login status has expired"。
+        if (!smsDevice.isEmpty()) body.put("devicesign", smsDevice);
+        JSONObject result;
+        try {
+            result = thunderPost("https://xluser-ssl.xunlei.com/xluser.core.login/v3/smslogin", body, thunderLoginHeaders());
+        } catch (Exception error) {
+            // 迅雷短信会话有效期只有几分钟，等待过久或中途重发都会报"登录状态已过期"
+            throw new IllegalStateException("验证码登录未通过：" + error.getMessage() + "；请点重新发送验证码，收到新短信后尽快填写");
+        }
+        String session = first(result, "sessionID", "session_id");
+        if (session.isEmpty()) throw new IllegalStateException("验证码登录未返回会话令牌，请重新发送验证码");
+        // cat 同款：sessionID → v1/auth/signin/token（安卓 client + secret）换正式 token
+        JSONObject token;
+        try {
+            token = thunderPost("https://xluser-ssl.xunlei.com/v1/auth/signin/token",
+                    new JSONObject().put("client_id", "Xp6vsxz_7IYVw2BB").put("client_secret", "Xp6vsy4tN9toTVdMSpomVdXpRmES")
+                            .put("provider", "access_end_point_token").put("signin_token", session),
+                    thunderTokenHeaders(deviceId));
+        } catch (Exception error) {
+            throw new IllegalStateException("换取登录令牌失败：" + error.getMessage() + "；请重新发送验证码再试一次");
+        }
+        // 设备指纹与安卓 client 标识随 token 落库：静默续期/校验全程同一套 client，避免再触发风控
+        token.put("device_id", deviceId).put("peer_id", peerId).put("oauth_client_id", "Xp6vsxz_7IYVw2BB");
+        THUNDER_SMS_PENDING.remove(pendingKey);
+        if (!hasAccount) {
+            // 新账号：与扫码登录 complete 同一条落库路径（saveOAuth）
+            JSONObject saved = CloudAccountStore.saveOAuth("thunder",
+                    name == null || name.isEmpty() ? "迅雷云盘" : name, token);
+            String newId = saved.optJSONArray("accounts") == null ? ""
+                    : saved.optJSONArray("accounts").optJSONObject(0).optString("id");
+            validateThunderAccess(deviceId, token, token);
+            return CloudAccountStore.setValidation(newId, "valid", "迅雷短信登录成功，Token 已通过账号检查");
+        }
+        saveThunderToken(deviceId, token, token);
+        CloudAccountStore.mergeProviderSecret("thunder", new JSONObject()
+                .put("device_id", deviceId).put("peer_id", peerId).put("oauth_client_id", "Xp6vsxz_7IYVw2BB"));
+        validateThunderAccess(deviceId, token, token);
+        return CloudAccountStore.setValidation(id, "valid", "迅雷短信登录成功，Token 已通过账号检查");
     }
 
     private static String md5(String value) throws Exception { return digest("MD5", value); }

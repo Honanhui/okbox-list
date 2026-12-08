@@ -1922,7 +1922,7 @@ async function handler(req, res) {
   if (pathname === "/api/cloud/gateway" && req.method === "GET") return json(res,200,await cloudHost.call({action:"gateway-status"}));
   if (pathname === "/api/cloud/accounts" && req.method === "POST") {
     const body = await readJsonBody(req);
-    const allowed = new Set(["save","delete","enable","disable","login","validate","auth-start","auth-poll","auth-cancel","tianyi-sms-send","tianyi-sms-submit"]);
+    const allowed = new Set(["save","delete","enable","disable","login","validate","auth-start","auth-poll","auth-cancel","tianyi-sms-send","tianyi-sms-submit","thunder-sms-send","thunder-sms-submit"]);
     if (!allowed.has(body.action)) throw createError(400, "未知网盘账号操作");
     let result=await tianyiQrAuth(body,requestContext.getStore()?.clientId||'');
     if(['tianyi-sms-send','tianyi-sms-submit'].includes(body.action))throw createError(400,'天翼已改为扫码登录，不使用短信登录');

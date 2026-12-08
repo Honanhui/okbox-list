@@ -104,7 +104,10 @@ public final class CloudTokenService {
      * 经验寿命约 30 天），可用 OKBOX_TIANIYI_RENEW_HOURS 调整。续期失败不
      * 抛异常——返回旧凭证让播放/校验继续，避免网络抖动打断链路。
      */
-    private static final long TIANIY_RENEW_INTERVAL = Math.max(1, Long.getLong("OKBOX_TIANIYI_RENEW_HOURS", 72)) * 60 * 60 * 1000L;
+    // 2026-12-08：72h 间隔实测不够——天翼会话 Cookie 约 19h 就被服务端判死，
+    // cat 蜘蛛/FlyMV 是"每次使用都滑动续期"所以不掉。改为默认 6h（可用
+    // OKBOX_TIANIYI_RENEW_HOURS 覆盖），既贴近高频滑动又不会每次请求都打续期链。
+    private static final long TIANIY_RENEW_INTERVAL = Math.max(1, Long.getLong("OKBOX_TIANIYI_RENEW_HOURS", 6)) * 60 * 60 * 1000L;
 
     private static JSONObject ensureTianyiFresh() throws Exception {
         JSONObject secret = CloudAccountStore.firstSecretForProvider("tianyi");

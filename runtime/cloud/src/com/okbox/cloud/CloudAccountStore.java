@@ -459,7 +459,9 @@ public final class CloudAccountStore {
         add(items, new Provider("tianyi", "天翼云盘", "cookie", "-11", 1, new String[]{"cookie"}, "Cookie"));
         add(items, new Provider("mobile139", "移动云盘", "token", "0", 1, new String[]{"token"}, "令牌"));
         add(items, new Provider("bilibili", "B站", "cookie", "0", 1, new String[]{"cookie"}, "Cookie"));
-        add(items, new Provider("thunder", "迅雷云盘", "password", "0", 1, new String[]{"username", "password"}, "账号", "密码"));
+        // 2026-12-08：迅雷账密登录持续触发风控/验证（cat 蜘蛛也只有短信登录），
+        // 按用户决策下线账密，改为 qr 模式（后台 UI：扫码 + 短信验证码两步）。
+        add(items, new Provider("thunder", "迅雷云盘", "qr", "0", 1, new String[]{}));
         add(items, new Provider("pikpak", "PikPak", "password", "0", 1, new String[]{"username", "password"}, "账号", "密码"));
         add(items, new Provider("baidu", "百度网盘", "cookie", "/", 2, new String[]{"cookie"}, "Cookie"));
         add(items, new Provider("guangya", "光鸭云盘", "oauth-token", "0", 1, new String[]{"token"}, "Token"));
