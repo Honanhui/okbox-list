@@ -35,7 +35,9 @@ export async function catNodeDanmaku(site,pathWithQuery,method,fetcher,body){
  if(!runtimeBase)throw Object.assign(new Error('该源没有内置弹幕'),{statusCode:404});
  const target=runtimeBase+'/danmaku'+String(pathWithQuery||'/danmaku');
  const init={method:['GET','HEAD','POST'].includes(String(method||'GET').toUpperCase())?String(method||'GET').toUpperCase():'GET',
-   headers:{accept:'application/json'},signal:AbortSignal.timeout(25000)};
+  // 2026-12-12：弹幕请求经 loader restore() 可能冷启动 Cat 运行时（最长 45s+），
+  // 原 25s 超时会在冷启动临界点掐死请求，App 侧表现为"该弹幕库没有内容"。放宽到 60s。
+   headers:{accept:'application/json'},signal:AbortSignal.timeout(60000)};
  if(body){init.headers['content-type']='application/json';init.body=typeof body==='string'?body:JSON.stringify(body);}
  const response=await fetcher(target,init);
  const text=await response.text();

@@ -30,6 +30,21 @@ const ANCHOR_PROXY_URL = new RegExp(
 /** 播放器真正需要的请求头；cookie/authorization 一律不下发。 */
 export const SAFE_PLAY_HEADERS = ['user-agent', 'referer', 'origin', 'accept', 'accept-language'];
 
+/**
+ * 从原始头里取出 cookie 备用：夸克/部分网盘 CDN 校验 Cookie，
+ * 裸头探活会 403。与 server.js 非代理分支的 withCookie 逻辑同源。
+ */
+function withCookieFrom(headers) {
+  const out = {};
+  if (!headers || typeof headers !== 'object') return out;
+  for (const [key, value] of Object.entries(headers)) {
+    if (String(key).toLowerCase() !== 'cookie') continue;
+    const text = String(value ?? '').trim();
+    if (text && !/[\r\n]/.test(text)) out[key] = text;
+  }
+  return out;
+}
+
 export function pickPlayHeaders(headers) {
   const out = {};
   if (!headers || typeof headers !== 'object') return out;
@@ -172,6 +187,15 @@ export function createDirectLinkResolver({ fetcher, token = '', ttlMs = 60_000, 
       let result = null;
       if (await probePlayable({ url: fromPst.url, headers: safe, fetcher, signal })) {
         result = { url: fromPst.url, headers: safe, headerFields: toHeaderFields(safe) };
+      } else {
+        // 2026-12-10 修复：夸克原画 CDN 校验 Cookie，裸头探活 403 导致直连
+        // 全部回落 /api/media 代理（与非代理分支 12-06 的 withCookie 修复同因）。
+        // 带 Cookie 重探一次；能过就随播放地址把 Cookie 下发给 mpv。
+        const withCookie = { ...safe, ...withCookieFrom(fromPst.headers) };
+        if (Object.keys(withCookie).length > Object.keys(safe).length
+          && await probePlayable({ url: fromPst.url, headers: withCookie, fetcher, signal })) {
+          result = { url: fromPst.url, headers: withCookie, headerFields: toHeaderFields(withCookie, ['cookie']) };
+        }
       }
       cache.set(cacheKey, { value: result, until: now() + (result ? ttlMs : 10_000) });
       if (cache.size > 512) cache.delete(cache.keys().next().value);
@@ -196,6 +220,14 @@ export function createDirectLinkResolver({ fetcher, token = '', ttlMs = 60_000, 
           const safe = pickPlayHeaders(data.headers);
           if (await probePlayable({ url, headers: safe, fetcher, signal })) {
             value = { url, headers: safe, headerFields: toHeaderFields(safe) };
+          } else {
+            // 2026-12-10 修复：夸克 CDN 需要 Cookie，裸头 403 时带 Cookie 重探
+            //（与非代理分支 12-06 的 withCookie 修复、上面 pst 分支保持一致）。
+            const withCookie = { ...safe, ...withCookieFrom(data.headers) };
+            if (Object.keys(withCookie).length > Object.keys(safe).length
+              && await probePlayable({ url, headers: withCookie, fetcher, signal })) {
+              value = { url, headers: withCookie, headerFields: toHeaderFields(withCookie, ['cookie']) };
+            }
           }
         }
       }

@@ -100,13 +100,20 @@ function start(runtime){if(runtime.child||stopping)return;
  if(!strictTls)runtimeLog.write({level:'info',runtimeId:runtime.id,message:'cat子进程已放开出站TLS校验（社区源证书过期兼容，OKBOX_CAT_STRICT_TLS=1 可关闭）'});runtime.child=child;capture(child.stdout,runtime,'stdout');capture(child.stderr,runtime,'stderr');runtime.initialized=new Map();child.on('error',()=>{});child.once('exit',(code,signal)=>{runtimeLog.write({level:code?'error':'info',runtimeId:runtime.id,message:'Cat子进程退出',code,signal});if(runtime.child===child){runtime.child=null;runtime.readyRoot=null;}});}
 async function readyOnce(runtime){
  let original=await fs.readFile(runtime.path+'/index.js','utf8');
- let patched=instrumentCat(original);
+ // 2026-12-10：CatVodOpen 架构源（OKBOX CatVodOpen，自建 OKbox-cat）不经 /proxy
+ // 代理——它的 play 直接返回 CDN 直链并自带 Cookie/UA header，App 侧
+ // StreamCacheServer 天然按直连缓存处理。instrumentCat 的锚点（fastify
+ // /website/api/credentials、/proxy/:provider/:sessionId）在这类 bundle 里
+ // 根本不存在，补丁未命中是"架构不同"而不是"结构变化"，重试毫无意义，
+ // 还会刷误导性的 warn。识别到就直接按 open 模式放行。
+ const isOpenArchitecture=original.indexOf('OKBOX CatVodOpen')>=0;
+ let patched=isOpenArchitecture?{enabled:true,cachePatched:false,directPatched:false,proxyPatched:false,searchPatched:false,source:original}:instrumentCat(original);
  // 补丁没命中就绝不能照常启动：那样会退化成 cat 原生的"代理 + 100MB 缓存"
  // 模式——同一部片 FantaPlayer 直连能播，我们却因分片丢失反复断流。
  // 2026-12-05 现场：23:56:34 / 23:57:13 两次重启后 credential/cache/direct/proxy
  // 四项同时 false。补丁匹配依赖 bundle 结构，读文件/重下会有竞态，所以重试；
  // 仍不命中就明确失败，让上层看到"补丁未命中"，而不是静默降级成断流。
- for(let attempt=0;attempt<3&&!patched.enabled;attempt+=1){
+ for(let attempt=0;attempt<3&&!patched.enabled&&!isOpenArchitecture;attempt+=1){
   await new Promise(resolve=>setTimeout(resolve,400));
   original=await fs.readFile(runtime.path+'/index.js','utf8');
   patched=instrumentCat(original);
@@ -115,12 +122,15 @@ async function readyOnce(runtime){
  // "搜索/详情/播放全挂"。现在降级启动（cat 原生代理 + 缓存），只记 warn，
  // 并在 /api/state 的 message 里能看出来；直连能力等 bundle 带回熟悉结构后
  // 会在下次启动自动恢复。
- if(!patched.enabled){
+ if(!patched.enabled&&!isOpenArchitecture){
   runtimeLog.write({level:'warn',runtimeId:runtime.id,message:'cat补丁未命中（bundle 结构变化）：本运行时降级为原生模式（无直连，走 /api/media），其余功能保持可用'});
+ }
+ if(isOpenArchitecture){
+  runtimeLog.write({level:'info',runtimeId:runtime.id,message:'CatVodOpen 架构源：播放地址自带直链+header，无需 cat 补丁'});
  }
  // 让"直连补丁有没有生效"在网关日志里可见：生效了才有 /__okbox/direct 可取真实地址，
  // 没生效时播放会静默退回 /api/media（表现就是所有字节仍然绕 NAS）。
- runtimeLog.write({level:patched.directPatched?'info':'warn',runtimeId:runtime.id,message:'cat补丁 credential='+patched.enabled+' cache='+patched.cachePatched+' direct='+patched.directPatched+' proxy='+patched.proxyPatched+' search='+patched.searchPatched});await fs.mkdir(runtime.path+'/bridge-runtime',{recursive:true});await fs.writeFile(runtime.path+'/bridge-runtime/package.json',JSON.stringify({type:'commonjs'}));await fs.writeFile(runtime.path+'/bridge-runtime/index.js',patched.source,{mode:0o600});
+ runtimeLog.write({level:(patched.directPatched||isOpenArchitecture)?'info':'warn',runtimeId:runtime.id,message:'cat补丁 credential='+patched.enabled+' cache='+patched.cachePatched+' direct='+patched.directPatched+' proxy='+patched.proxyPatched+' search='+patched.searchPatched+(isOpenArchitecture?' (open架构无需补丁)':'')});await fs.mkdir(runtime.path+'/bridge-runtime',{recursive:true});await fs.writeFile(runtime.path+'/bridge-runtime/package.json',JSON.stringify({type:'commonjs'}));await fs.writeFile(runtime.path+'/bridge-runtime/index.js',patched.source,{mode:0o600});
  // 预加载 vod-guard（见 runtime/vod-guard.cjs）：把对缺失分片的无限 open
  // 重试改成 3 次即中止，避免请求永不结束 + 日志被 ENOENT 刷爆。
  await fs.copyFile(new URL('./vod-guard.cjs',import.meta.url),runtime.path+'/bridge-runtime/vod-guard.cjs').catch(error=>{runtimeLog.write({level:'warn',runtimeId:runtime.id,message:'vod-guard 写入失败 '+String(error&&error.message||error).slice(0,120)});});runtime.credentialHook=patched.enabled;start(runtime);const deadline=Date.now()+45000;while(Date.now()<deadline){try{const response=await fetch(`http://127.0.0.1:${runtime.port}/config`,{signal:AbortSignal.timeout(2000)});if(response.ok){const root=await response.json();if(Array.isArray(root.video?.sites)){runtime.readyRoot=root;return root;}}}catch{}if(!runtime.child)throw new Error('Cat 程序启动失败或不兼容');await new Promise(resolve=>setTimeout(resolve,250));}throw new Error('Cat 程序启动超时');}

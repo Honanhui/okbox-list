@@ -58,7 +58,18 @@ export async function forwardMediaBody(upstream,res,idleTimeoutMs=0,onIdle=null)
    const {done,value}=await reader.read();
    arm();
    if(done)break;
-   if(!res.write(value)){await new Promise(resolve=>res.once('drain',resolve));if(res.destroyed)break;}
+   if(!res.write(value)){
+    // 2026-12-10 修复：write 返回 false 是"客户端暂时不读"（WiFi 瞬断/背压），
+    // 上游数据仍在 TCP 缓冲里，不能按上游空闲判死——2026-12-10 现场：设备
+    // WiFi 每 30~60 秒抖一次，看门狗把正在背压等待的上游整条掐死，网络恢复
+    // 后 mpv 拿到的已是死连接，表现为播十几秒就黑屏"取流中断"。
+    // 所以背压等待期间停表，客户端恢复读取后再重新盯上游；客户端真断开时
+    // fetchMediaUpstream 的 res 'close' 监听会取消上游，不会留下僵尸。
+    clearTimeout(timer);
+    await new Promise(resolve=>res.once('drain',resolve));
+    if(res.destroyed)break;
+    arm();
+   }
   }
   clearTimeout(timer);
   if(!res.writableEnded&&!res.destroyed)res.end();
